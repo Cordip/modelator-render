@@ -130,7 +130,16 @@ fn check_native_buffer_format(fmt: &str, expected_code: char, label: &str) -> Py
         '@' | '=' | '<' | '>' | '!' => (Some(first), chars.as_str()),
         _ => (None, fmt),
     };
-    if rest.len() != 1 || rest.chars().next() != Some(expected_code) {
+    let code_matches = rest.len() == 1
+        && match rest.chars().next() {
+            Some(c) if c == expected_code => true,
+            // On 64-bit Windows (LLP64), `ctypes.c_uint32` / `array('L')` expose `'L'` (4-byte ulong).
+            Some('L') if expected_code == 'I' && std::mem::size_of::<std::os::raw::c_ulong>() == 4 => {
+                true
+            }
+            _ => false,
+        };
+    if !code_matches {
         return Ok(false);
     }
     let is_wrong_endian = match prefix {
@@ -226,28 +235,17 @@ fn try_extract_f32_triples_from_buffer(
                 slice.len()
             )));
         }
-        out.extend(slice.chunks_exact(12).map(|chunk| {
-            [
-                f32::from_ne_bytes([
-                    chunk[0].get(),
-                    chunk[1].get(),
-                    chunk[2].get(),
-                    chunk[3].get(),
-                ]),
-                f32::from_ne_bytes([
-                    chunk[4].get(),
-                    chunk[5].get(),
-                    chunk[6].get(),
-                    chunk[7].get(),
-                ]),
-                f32::from_ne_bytes([
-                    chunk[8].get(),
-                    chunk[9].get(),
-                    chunk[10].get(),
-                    chunk[11].get(),
-                ]),
-            ]
-        }));
+        // Fast bulk memcpy into `Vec<[f32; 3]>` (alignment-safe via byte copy, native endian verified, Opt #3).
+        // SAFETY: `slice` is a valid C-contiguous buffer of `expected_bytes == n_triples * 12` bytes,
+        // `out` has capacity >= `n_triples` (`expected_bytes` bytes), and `f32` has no invalid bit patterns.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slice.as_ptr() as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                expected_bytes,
+            );
+            out.set_len(n_triples);
+        }
     } else {
         let raw = buf.to_vec(py)?;
         if raw.len() != expected_bytes {
@@ -344,28 +342,17 @@ fn try_extract_u32_triples_from_buffer(
                 slice.len()
             )));
         }
-        out.extend(slice.chunks_exact(12).map(|chunk| {
-            [
-                u32::from_ne_bytes([
-                    chunk[0].get(),
-                    chunk[1].get(),
-                    chunk[2].get(),
-                    chunk[3].get(),
-                ]),
-                u32::from_ne_bytes([
-                    chunk[4].get(),
-                    chunk[5].get(),
-                    chunk[6].get(),
-                    chunk[7].get(),
-                ]),
-                u32::from_ne_bytes([
-                    chunk[8].get(),
-                    chunk[9].get(),
-                    chunk[10].get(),
-                    chunk[11].get(),
-                ]),
-            ]
-        }));
+        // Fast bulk memcpy into `Vec<[u32; 3]>` (alignment-safe via byte copy, native endian verified, Opt #3).
+        // SAFETY: `slice` is a valid C-contiguous buffer of `expected_bytes == n_triples * 12` bytes,
+        // `out` has capacity >= `n_triples` (`expected_bytes` bytes), and `u32` has no invalid bit patterns.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slice.as_ptr() as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                expected_bytes,
+            );
+            out.set_len(n_triples);
+        }
     } else {
         let raw = buf.to_vec(py)?;
         if raw.len() != expected_bytes {
@@ -486,6 +473,13 @@ impl PyCamera {
         near: f32,
     ) -> PyResult<Self> {
         let proj = parse_projection(projection)?;
+        if let Some(ohe) = ortho_half_extent {
+            if !ohe.is_finite() || ohe <= 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "ortho_half_extent must be finite and > 0, got {ohe}"
+                )));
+            }
+        }
         Ok(Self {
             spec: CameraSpec::LookAt {
                 position: Vec3::from_array(position),
@@ -514,6 +508,18 @@ impl PyCamera {
         near: f32,
     ) -> PyResult<Self> {
         let proj = parse_projection(projection)?;
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "zoom must be finite and > 0, got {zoom}"
+            )));
+        }
+        if let Some(d) = distance {
+            if !d.is_finite() || d <= 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "distance must be finite and > 0, got {d}"
+                )));
+            }
+        }
         Ok(Self {
             spec: CameraSpec::Orbit {
                 azimuth_deg,
@@ -542,10 +548,32 @@ impl PyCamera {
         padding: f32,
     ) -> PyResult<Self> {
         let proj = parse_projection(projection)?;
+        let bmin = Vec3::from_array(box_min);
+        let bmax = Vec3::from_array(box_max);
+        if !bmin.is_finite() || !bmax.is_finite() {
+            return Err(PyValueError::new_err(
+                "box_min and box_max must contain finite coordinates",
+            ));
+        }
+        if bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z {
+            return Err(PyValueError::new_err(
+                "FocusBox bounds must satisfy box_min <= box_max",
+            ));
+        }
+        if !padding.is_finite() || !(0.0..=10.0).contains(&padding) {
+            return Err(PyValueError::new_err(format!(
+                "padding must be finite in 0.0..=10.0, got {padding}"
+            )));
+        }
+        if !fov_deg.is_finite() || !(1.0..=175.0).contains(&fov_deg) {
+            return Err(PyValueError::new_err(format!(
+                "fov_deg must be finite in 1.0..=175.0, got {fov_deg}"
+            )));
+        }
         Ok(Self {
             spec: CameraSpec::FocusBox {
-                box_min: Vec3::from_array(box_min),
-                box_max: Vec3::from_array(box_max),
+                box_min: bmin,
+                box_max: bmax,
                 azimuth_deg,
                 elevation_deg,
                 projection: proj,

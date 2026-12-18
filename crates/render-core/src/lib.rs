@@ -477,4 +477,579 @@ mod tests {
         };
         verify_strip_count_determinism_test_hook(&scene, &cam, &opts);
     }
+
+    #[test]
+    fn simd_rast_unsigned_u32_high_bit_and_mask_select_all_patterns() {
+        use crate::simd_rast::{F32x4, I32x4};
+
+        // Unsigned u32 tie-break across sign-bit boundary (0, 0x7FFF_FFFF, 0x8000_0000, u32::MAX).
+        let eq_z = F32x4::splat(2.0);
+        let old_vis = [0u32, 0x7FFF_FFFF, 0x8000_0000, u32::MAX];
+        // new_vis = 0x8000_0000 < lane 3 only (u32::MAX) -> bit 3 set (0b1000).
+        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0x8000_0000, &old_vis).movemask(), 0b1000);
+        // new_vis = 0x7FFF_FFFF < lanes 2 and 3 -> 0b1100.
+        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0x7FFF_FFFF, &old_vis).movemask(), 0b1100);
+        // new_vis = 0 < lanes 1, 2, 3 -> 0b1110.
+        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0, &old_vis).movemask(), 0b1110);
+
+        // Mask4::select_f32 and Mask4::store_u32_splat over all 16 bitmask combinations.
+        let a = F32x4::from_array([10.0, 20.0, 30.0, 40.0]);
+        let b = F32x4::from_array([1.0, 2.0, 3.0, 4.0]);
+        let z0 = I32x4::splat(0);
+        for pat in 0u32..16 {
+            let v = I32x4::from_array([
+                if (pat & 1) != 0 { 0 } else { -1 },
+                if (pat & 2) != 0 { 0 } else { -1 },
+                if (pat & 4) != 0 { 0 } else { -1 },
+                if (pat & 8) != 0 { 0 } else { -1 },
+            ]);
+            let m = I32x4::all_nonneg3(v, z0, z0);
+            assert_eq!(m.movemask(), pat);
+            let sel = m.select_f32(a, b).to_array();
+            let mut dst = [99u32; 4];
+            m.store_u32_splat(77, &mut dst);
+            for lane in 0..4 {
+                let on = ((pat >> lane) & 1) != 0;
+                assert_eq!(sel[lane], if on { (lane as f32 + 1.0) * 10.0 } else { lane as f32 + 1.0 });
+                assert_eq!(dst[lane], if on { 77 } else { 99 });
+            }
+        }
+    }
+
+    #[test]
+    fn tile_rast_guard_band_nonfinite_boundary_dedup_and_grid_modes() {
+        use crate::tile_rast::{guard_band_clip_2d, TileStateGrid, TriSetup};
+
+        // Bug #1: guard_band_clip_2d rejects +/-Inf and NaN cleanly instead of inventing vertices.
+        let (n_inf, _) = guard_band_clip_2d(
+            [f32::INFINITY, 0.0, 1.0],
+            [10.0, 10.0, 1.0],
+            [0.0, 10.0, 1.0],
+            128,
+            128,
+        );
+        assert_eq!(n_inf, 0);
+        let (n_nan, _) = guard_band_clip_2d(
+            [f32::NAN, 0.0, 1.0],
+            [10.0, 10.0, 1.0],
+            [0.0, 10.0, 1.0],
+            128,
+            128,
+        );
+        assert_eq!(n_nan, 0);
+
+        // Bug #6: Vertex lying strictly on the guard-band boundary (-16384.0) clipped across
+        // multiple planes must deduplicate boundary points so <= 5 fan triangles cover the whole polygon.
+        let (nc, ctris) = guard_band_clip_2d(
+            [-16_384.0, -20_000.0, 1.0],
+            [20_000.0, 20_000.0, 1.0],
+            [-20_000.0, 20_000.0, 1.0],
+            128,
+            128,
+        );
+        assert!((1..=5).contains(&nc));
+        for &(p0, p1, p2) in &ctris[..nc] {
+            assert!(p0[0].is_finite() && p1[0].is_finite() && p2[0].is_finite());
+        }
+
+        // TileStateGrid<16, 256, 16> (AaMode::None): trivial-accept occluder + micro-triangle Early-Z (Opt #4).
+        let mut grid16: TileStateGrid<16, 256, 16> = TileStateGrid::new();
+        grid16.reset(16);
+        let big_front = TriSetup::build(
+            1, 0.0, 0.0, 1.0, 16.0, 0.0, 1.0, 0.0, 16.0, 1.0, 32, 32, false, false,
+        )
+        .unwrap();
+        let big_front2 = TriSetup::build(
+            2, 16.0, 0.0, 1.0, 16.0, 16.0, 1.0, 0.0, 16.0, 1.0, 32, 32, false, false,
+        )
+        .unwrap();
+        grid16.rasterize_tri(&big_front, 0, 0, 16, 16);
+        grid16.rasterize_tri(&big_front2, 0, 0, 16, 16);
+        assert!(grid16.vis.iter().all(|&v| v == 1 || v == 2));
+
+        // Occluded micro-triangle behind z=1.0 must not overwrite any pixel.
+        let micro_behind = TriSetup::build(
+            99, 4.1, 4.1, 5.0, 5.9, 4.1, 5.0, 4.1, 5.9, 5.0, 32, 32, false, false,
+        )
+        .unwrap();
+        grid16.rasterize_tri(&micro_behind, 0, 0, 16, 16);
+        assert!(grid16.vis.iter().all(|&v| v != 99));
+
+        // TileStateGrid<32, 1024, 64> (AaMode::Grid4x4) + extreme Z (Bug #13).
+        let mut grid32: TileStateGrid<32, 1024, 64> = TileStateGrid::new();
+        grid32.reset(32);
+        let extreme_z = TriSetup::build(
+            7, 0.0, 0.0, -1e37, 32.0, 0.0, 1e37, 0.0, 32.0, 0.0, 32, 32, false, false,
+        )
+        .unwrap();
+        grid32.rasterize_tri(&extreme_z, 0, 0, 32, 32);
+        assert!(grid32.vis.iter().any(|&v| v == 7));
+    }
+
+    #[test]
+    fn meshlet_incoherent_morton_sort_active_vertex_mask_and_persp_cull() {
+        use crate::camera::{CameraSpec, ProjectionMode};
+        use crate::rasterizer::{render_single_camera, RenderBackend};
+
+        // Build a closed > 4096-tri sphere, then shuffle triangle indices deterministically to
+        // trigger `!is_spatially_coherent`, branchless `morton20`, and `radix_sort_morton20`.
+        let (rings, segs) = (64usize, 128usize);
+        let mut verts = vec![[0.0f32, 0.0, 50.0]];
+        for r in 1..rings {
+            let th = std::f32::consts::PI * (r as f32) / (rings as f32);
+            let z = 50.0 * th.cos();
+            let rad = 50.0 * th.sin();
+            for s in 0..segs {
+                let ph = 2.0 * std::f32::consts::PI * (s as f32) / (segs as f32);
+                verts.push([rad * ph.cos(), rad * ph.sin(), z]);
+            }
+        }
+        verts.push([0.0, 0.0, -50.0]);
+        let bot = (verts.len() - 1) as u32;
+        let mut tris = Vec::new();
+        for s in 0..segs {
+            let s2 = (s + 1) % segs;
+            tris.push([0, (1 + s) as u32, (1 + s2) as u32]);
+        }
+        for r in 0..(rings - 2) {
+            let r0 = 1 + r * segs;
+            let r1 = r0 + segs;
+            for s in 0..segs {
+                let s2 = (s + 1) % segs;
+                tris.push([(r0 + s) as u32, (r1 + s) as u32, (r1 + s2) as u32]);
+                tris.push([(r0 + s) as u32, (r1 + s2) as u32, (r0 + s2) as u32]);
+            }
+        }
+        let last = 1 + (rings - 2) * segs;
+        for s in 0..segs {
+            let s2 = (s + 1) % segs;
+            tris.push([(last + s) as u32, bot, (last + s2) as u32]);
+        }
+
+        // Deterministic stride permutation breaks spatial coherence.
+        let mut shuffled = Vec::with_capacity(tris.len());
+        let step = 997usize;
+        let mut cur = 0usize;
+        for _ in 0..tris.len() {
+            shuffled.push(tris[cur]);
+            cur = (cur + step) % tris.len();
+        }
+        let scene = Scene::from_owned_mesh(verts, shuffled, 0, Some("shuffled_sphere".into())).unwrap();
+        let ml = scene.get_or_build_meshlets().expect("meshlets built");
+        assert!(
+            !ml.tri_order.is_empty(),
+            "Shuffled sphere should trigger Morton sorting (non-empty tri_order)"
+        );
+        assert_eq!(ml.tri_order.len(), scene.triangle_count());
+
+        // Perspective meshlet normal-cone culling vs non-culled render must both succeed cleanly.
+        let persp_cam = CameraSpec::Orbit {
+            azimuth_deg: 35.0,
+            elevation_deg: 25.0,
+            target: None,
+            distance: None,
+            up: None,
+            projection: ProjectionMode::Perspective,
+            fov_deg: 45.0,
+            zoom: 1.0,
+            near: 0.0,
+        };
+        let opts_cull = RenderOptions {
+            width: 96,
+            height: 96,
+            aa_mode: AaMode::Rgss4,
+            backface_culling: true,
+            backend: RenderBackend::Raster,
+            ..RenderOptions::default()
+        };
+        let p_cull = render_single_camera(&scene, &persp_cam, &opts_cull).unwrap();
+        assert!(p_cull.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // >= 16,384 vertices with tight zoomed-in view exercises `active_vertex_block_mask`.
+        let mut big_v = Vec::with_capacity(18_000);
+        let mut big_t = Vec::with_capacity(6_000);
+        for i in 0..6000u32 {
+            let x = (i % 100) as f32 * 10.0;
+            let z = (i / 100) as f32 * 10.0;
+            let b = big_v.len() as u32;
+            big_v.push([x, 0.0, z]);
+            big_v.push([x + 8.0, 0.0, z]);
+            big_v.push([x + 4.0, 0.0, z + 8.0]);
+            big_t.push([b, b + 1, b + 2]);
+        }
+        let big_scene = Scene::from_owned_mesh(big_v, big_t, 0, None).unwrap();
+        let zoom_cam = CameraSpec::Preset {
+            name: "front".into(),
+            zoom: 8.0,
+        };
+        let p_zoom = render_single_camera(&big_scene, &zoom_cam, &opts_cull).unwrap();
+        assert!(p_zoom.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn bvh4_edge_cases_empty_single_tri_parallel_neg_zero_telephoto_and_multiwindow() {
+        use crate::bvh::Bvh4;
+        use crate::camera::{CameraSpec, ProjectionMode};
+        use crate::math::Vec3;
+        use crate::rasterizer::{render_single_camera, RenderBackend};
+
+        // Empty scene -> Bvh4::build returns None.
+        let empty = Scene::new();
+        assert!(Bvh4::build(&empty).is_none());
+
+        // Single-triangle scene (root is directly a leaf).
+        let single = Scene::from_owned_mesh(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 0.0, 10.0]],
+            vec![[0, 1, 2]],
+            0,
+            None,
+        )
+        .unwrap();
+        let bvh_single = Bvh4::build(&single).expect("single tri BVH4");
+        assert!(bvh_single.memory_bytes() > 0);
+
+        // Multi-window streaming BVH4 (height = 300 > STREAM_WINDOW_ROWS=128) with cavity=true.
+        let (cv, ct) = make_unit_cube();
+        let cube = Scene::from_owned_mesh(cv, ct, 0, Some("cube".into())).unwrap();
+        let opts_mw = RenderOptions {
+            width: 64,
+            height: 300,
+            aa_mode: AaMode::Rgss4,
+            cavity: true,
+            backend: RenderBackend::Bvh4,
+            ..RenderOptions::default()
+        };
+        let p_mw = render_single_camera(
+            &cube,
+            &CameraSpec::Preset {
+                name: "iso".into(),
+                zoom: 1.0,
+            },
+            &opts_mw,
+        )
+        .unwrap();
+        assert!(p_mw.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Bug #3: 20x20 planar grid strictly on x=0 (scene center) at telephoto distance 1e6.
+        let mut gv = Vec::new();
+        let mut gt = Vec::new();
+        let n = 20usize;
+        for iz in 0..=n {
+            for iy in 0..=n {
+                let y = -10.0 + 20.0 * (iy as f32 / n as f32);
+                let z = -10.0 + 20.0 * (iz as f32 / n as f32);
+                gv.push([0.0, y, z]);
+            }
+        }
+        for iz in 0..n {
+            for iy in 0..n {
+                let a = (iz * (n + 1) + iy) as u32;
+                let b = a + 1;
+                let c = a + (n + 1) as u32;
+                let d = c + 1;
+                gt.push([a, b, d]);
+                gt.push([a, d, c]);
+            }
+        }
+        let plane = Scene::from_owned_mesh(gv, gt, 0, None).unwrap();
+        let tele_cam = CameraSpec::LookAt {
+            position: Vec3::new(-1e6, -1e6, 1e6),
+            target: Some(Vec3::new(0.0, 0.0, 0.0)),
+            up: Vec3::new(0.0, 0.0, 1.0),
+            projection: ProjectionMode::Perspective,
+            fov_deg: 0.002,
+            ortho_half_extent: None,
+            near: 0.0,
+        };
+        let opts_tele = RenderOptions {
+            width: 96,
+            height: 96,
+            aa_mode: AaMode::None,
+            cavity: false,
+            backend: RenderBackend::Bvh4,
+            ..RenderOptions::default()
+        };
+        let png_tele = render_single_camera(&plane, &tele_cam, &opts_tele).unwrap();
+        assert!(png_tele.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn raster_large_streaming_paths_and_wide_binning() {
+        use crate::camera::CameraSpec;
+        use crate::rasterizer::{render_single_camera, RenderBackend};
+
+        let (cv, ct) = make_unit_cube();
+        let cube = Scene::from_owned_mesh(cv, ct, 0, Some("cube".into())).unwrap();
+        let cam = CameraSpec::Preset {
+            name: "iso".into(),
+            zoom: 1.0,
+        };
+
+        // Streaming O(W) single-view path (> 1024*1024 px) for both raster and bvh4.
+        for backend in [RenderBackend::Raster, RenderBackend::Bvh4] {
+            let opts = RenderOptions {
+                width: 1025,
+                height: 1025,
+                aa_mode: AaMode::None,
+                cavity: true,
+                backend,
+                ..RenderOptions::default()
+            };
+            let png = render_single_camera(&cube, &cam, &opts).unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        // Wide-triangle binning across > 32 tile columns (width=600 -> 38 tiles wide).
+        let opts_wide = RenderOptions {
+            width: 600,
+            height: 64,
+            aa_mode: AaMode::Rgss4,
+            cavity: false,
+            backend: RenderBackend::Raster,
+            ..RenderOptions::default()
+        };
+        let png_wide = render_single_camera(&cube, &cam, &opts_wide).unwrap();
+        assert!(png_wide.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn mesh_flat_buffers_clone_validation_transforms_and_tilted_z_fighting() {
+        use crate::math::{Affine3MF, Vec3};
+        use crate::mesh::PartSpan;
+
+        // from_flat_buffers positive & negative.
+        let ok = Scene::from_flat_buffers(
+            &[0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+            &[0, 1, 2],
+            0,
+            Some("flat".into()),
+        )
+        .unwrap();
+        assert_eq!(ok.triangle_count(), 1);
+        assert!(Scene::from_flat_buffers(&[0.0, 1.0], &[0, 1, 2], 0, None).is_err());
+        assert!(Scene::from_flat_buffers(&[0.0; 9], &[0, 1], 0, None).is_err());
+
+        // clone() resets accel cache cleanly; invalidate_accel() works.
+        let (cv, ct) = make_unit_cube();
+        let mut sc = Scene::from_owned_mesh(cv, ct, 0, None).unwrap();
+        let mem_before = sc.memory_bytes();
+        let _ = sc.get_or_build_bvh4().unwrap();
+        assert!(sc.memory_bytes() > mem_before);
+        let cloned = sc.clone();
+        assert_eq!(cloned.memory_bytes(), mem_before);
+        sc.invalidate_accel();
+        assert_eq!(sc.memory_bytes(), mem_before);
+
+        // validate_structure negative cases: empty parts, bad vert_end, invalid aabb.
+        let mut bad = sc.clone();
+        bad.parts.clear();
+        assert!(bad.validate_structure().is_err());
+        let mut bad_v = sc.clone();
+        bad_v.parts = vec![PartSpan {
+            tri_start: 0,
+            tri_end: 12,
+            vert_start: 0,
+            vert_end: 99,
+            part_index: 0,
+            name: None,
+        }];
+        assert!(bad_v.validate_structure().is_err());
+
+        // push_transformed_part negative (NaN transform) & positive reflection.
+        let mut tf_nan = Affine3MF::identity();
+        tf_nan.m[0] = f64::NAN;
+        assert!(sc
+            .push_transformed_part(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], &tf_nan, 1, None)
+            .is_err());
+        let mut tf_refl = Affine3MF::identity();
+        tf_refl.m[0] = -1.0;
+        assert!(sc
+            .push_transformed_part(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], &tf_refl, 1, None)
+            .is_ok());
+
+        // Bug #8: Large 100mm flat face + small 2mm patch 0.01mm above tilted 1 deg MUST be caught!
+        let mut zsc = Scene::new();
+        let big_v = vec![[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [0.0, 50.0, 0.0]];
+        let tilt_dz = 2.0f32 * (1.0f32.to_radians()).sin();
+        let small_v = vec![[-1.0, -1.0, 0.01], [1.0, -1.0, 0.01 + tilt_dz], [0.0, 1.0, 0.01]];
+        zsc.push_indexed_part(&big_v, &[[0, 1, 2]], 0, Some("big".into())).unwrap();
+        zsc.push_indexed_part(&small_v, &[[0, 1, 2]], 1, Some("small".into())).unwrap();
+        let rep = zsc.detect_z_fighting(0.15, 12.0, false).unwrap();
+        assert_eq!(rep.conflict_pairs, 1, "Bug #8: small tilted patch on big face was missed!");
+
+        // include_same_part=true catches duplicate coplanar triangles inside one part.
+        let dup_same = Scene::from_owned_mesh(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0]],
+            vec![[0, 1, 2], [0, 1, 2]],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dup_same.detect_z_fighting(0.15, 12.0, false).unwrap().conflict_pairs, 0);
+        assert_eq!(dup_same.detect_z_fighting(0.15, 12.0, true).unwrap().conflict_pairs, 1);
+        let _ = Vec3::new(0.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn camera_and_math_edge_and_negative_cases_bugs_5_and_14() {
+        use crate::camera::{CameraSpec, ProjectionMode};
+        use crate::math::{Affine3MF, Vec3};
+        use crate::rasterizer::render_single_camera;
+
+        // Bug #5: 1e-10 mm micro-box and degenerate point FocusBox resolve & render cleanly.
+        let s = 1e-10f32;
+        let micro_v = vec![
+            [0.0, 0.0, 0.0], [s, 0.0, 0.0], [s, s, 0.0], [0.0, s, 0.0],
+            [0.0, 0.0, s], [s, 0.0, s], [s, s, s], [0.0, s, s],
+        ];
+        let (_, ct) = make_unit_cube();
+        let micro = Scene::from_owned_mesh(micro_v, ct, 0, None).unwrap();
+        let orbit = CameraSpec::Orbit {
+            azimuth_deg: 35.0,
+            elevation_deg: 25.0,
+            target: None,
+            distance: None,
+            up: Some(Vec3::new(0.0, 1.0, 0.0)),
+            projection: ProjectionMode::Perspective,
+            fov_deg: 45.0,
+            zoom: 1.0,
+            near: 0.0,
+        };
+        let resolved = orbit.resolve(&micro.aabb, 0.15, 64, 64).unwrap();
+        match resolved.projection {
+            crate::camera::ResolvedProjection::Perspective { near, .. } => {
+                assert!(near < 1e-10, "Bug #5: adaptive_near ({near}) clipped 1e-10 micro scene!");
+            }
+            _ => panic!("expected perspective"),
+        }
+        let png = render_single_camera(&micro, &orbit, &RenderOptions { width: 32, height: 32, ..RenderOptions::default() }).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Degenerate point FocusBox resolves cleanly without clipping near > dist.
+        let pt_focus = CameraSpec::FocusBox {
+            box_min: Vec3::new(5.0, 5.0, 5.0),
+            box_max: Vec3::new(5.0, 5.0, 5.0),
+            azimuth_deg: 35.0,
+            elevation_deg: 25.0,
+            projection: ProjectionMode::Perspective,
+            fov_deg: 45.0,
+            padding: 0.15,
+        };
+        assert!(pt_focus.resolve(&micro.aabb, 0.15, 64, 64).is_ok());
+
+        // Negative camera checks: inverted FocusBox, zero up, bad padding, bad zoom.
+        let inv_focus = CameraSpec::FocusBox {
+            box_min: Vec3::new(10.0, 0.0, 0.0),
+            box_max: Vec3::new(0.0, 10.0, 10.0),
+            azimuth_deg: 0.0,
+            elevation_deg: 0.0,
+            projection: ProjectionMode::Orthographic,
+            fov_deg: 45.0,
+            padding: 0.1,
+        };
+        assert!(inv_focus.resolve(&micro.aabb, 0.15, 64, 64).is_err());
+
+        let bad_look = CameraSpec::LookAt {
+            position: Vec3::new(0.0, 0.0, 10.0),
+            target: Some(Vec3::new(0.0, 0.0, 0.0)),
+            up: Vec3::new(0.0, 0.0, 0.0),
+            projection: ProjectionMode::Perspective,
+            fov_deg: 45.0,
+            ortho_half_extent: None,
+            near: 0.0,
+        };
+        assert!(bad_look.resolve(&micro.aabb, 0.15, 64, 64).is_err());
+
+        // Bug #14: Affine3MF::parse_str extreme uniform scales 1e-160 / 1e160 + negative cases.
+        assert!(Affine3MF::parse_str("1e-160 0 0 0 1e-160 0 0 0 1e-160 0 0 0").is_ok());
+        assert!(Affine3MF::parse_str("1e160 0 0 0 1e160 0 0 0 1e160 0 0 0").is_ok());
+        assert!(Affine3MF::parse_str("1 0 0 0 1 0 0 0 1 0 0").is_err()); // 11 tokens
+        assert!(Affine3MF::parse_str("0 0 0 0 0 0 0 0 0 0 0 0").is_err()); // singular
+        assert!(Affine3MF::parse_str("NaN 0 0 0 1 0 0 0 1 0 0 0").is_err());
+    }
+
+    #[test]
+    fn threemf_streaming_event_limit_spec_checks_and_export_bugs_2_7_11_12() {
+        use std::io::{Cursor, Write};
+        use crate::threemf::{
+            export_3mf_file, export_3mf_writer, parse_3mf_bytes_with_limits, ParseLimits,
+        };
+
+        let make_zip = |files: &[(&str, &str)]| -> Vec<u8> {
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut zf = zip::ZipWriter::new(&mut cur);
+                let opts = zip::write::SimpleFileOptions::default();
+                for &(name, body) in files {
+                    zf.start_file(name, opts).unwrap();
+                    zf.write_all(body.as_bytes()).unwrap();
+                }
+                zf.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        // Bug #2: Giant 200 KiB XML comment is rejected while streaming under max_event_bytes=4096.
+        let giant_comment = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <!-- {} -->
+  <resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+  <build><item objectid="1"/></build>
+</model>"#,
+            "A".repeat(200_000)
+        );
+        let z_giant = make_zip(&[("3D/3dmodel.model", &giant_comment)]);
+        let lim = ParseLimits {
+            max_event_bytes: 4096,
+            ..ParseLimits::default()
+        };
+        assert!(parse_3mf_bytes_with_limits(&z_giant, lim).is_err());
+
+        // Duplicate <vertices>, duplicate <build>, and missing <build> rejected.
+        let dup_verts = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><vertices/><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+  <build><item objectid="1"/></build>
+</model>"#;
+        assert!(parse_3mf_bytes_with_limits(&make_zip(&[("3D/3dmodel.model", dup_verts)]), ParseLimits::default()).is_err());
+
+        let dup_build = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+  <build><item objectid="1"/></build><build><item objectid="1"/></build>
+</model>"#;
+        assert!(parse_3mf_bytes_with_limits(&make_zip(&[("3D/3dmodel.model", dup_build)]), ParseLimits::default()).is_err());
+
+        // Bug #12: export_3mf_writer rejects NaN vertices even without verify=true.
+        let (cv, ct) = make_unit_cube();
+        let mut nan_sc = Scene::from_owned_mesh(cv.clone(), ct.clone(), 0, None).unwrap();
+        nan_sc.vertices[0][0] = f32::NAN;
+        assert!(export_3mf_writer(&nan_sc, Cursor::new(Vec::new())).is_err());
+
+        // Bug #7: High-offset closed cube at (1.1e6, 2.2e6, 3.3e6) exports as type="model".
+        let off = [1_100_000.0f32, 2_200_000.0, 3_300_000.0];
+        let shifted_v: Vec<[f32; 3]> = cv
+            .iter()
+            .map(|&[x, y, z]| [off[0] + x * 0.25, off[1] + y * 0.25, off[2] + z * 0.25])
+            .collect();
+        let shifted_sc = Scene::from_owned_mesh(shifted_v, ct, 0, Some("high_off".into())).unwrap();
+        let exported = export_3mf_bytes(&shifted_sc, true).unwrap();
+        let mut za = zip::ZipArchive::new(Cursor::new(exported)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut za.by_name("3D/3dmodel.model").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains(r#"type="model""#), "Bug #7: high-offset closed solid downgraded to surface!");
+
+        // Bug #11: Concurrent export_3mf_file calls in the same process never collide on temp filename.
+        let tmp_dir = std::env::temp_dir().join(format!("modelator_t11_{}", std::process::id()));
+        let p1 = tmp_dir.join("a.3mf");
+        let p2 = tmp_dir.join("b.3mf");
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| export_3mf_file(&shifted_sc, &p1, true));
+            let h2 = s.spawn(|| export_3mf_file(&shifted_sc, &p2, true));
+            h1.join().unwrap().unwrap();
+            h2.join().unwrap().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

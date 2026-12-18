@@ -688,6 +688,17 @@ fn quick_quant_area_and_bbox(
     {
         return None;
     }
+    // Fast f32 screen-bounds reject before f64 quantization (Opt #6).
+    let fmin_x = fmin(fmin(x0, x1), x2);
+    let fmax_x = fmax(fmax(x0, x1), x2);
+    if fmax_x < 0.0 || fmin_x > rw as f32 {
+        return None;
+    }
+    let fmin_y = fmin(fmin(y0, y1), y2);
+    let fmax_y = fmax(fmax(y0, y1), y2);
+    if fmax_y < 0.0 || fmin_y > rh as f32 {
+        return None;
+    }
     // Check physical (unsnapped) facing & zero-area BEFORE fixed-point snapping (R3, R4).
     let area_phys = unsnapped_signed_area2(x0, y0, x1, y1, x2, y2);
     if !area_phys.is_finite() || area_phys.abs() <= 1e-12 {
@@ -1046,18 +1057,18 @@ impl PreparedView {
                         let inv1 = 1.0 / c1[2];
                         let inv2 = 1.0 / c2[2];
                         let p0 = [
-                            pp.half_w + c0[0] * pp.fx * inv0,
-                            pp.half_h - c0[1] * pp.fy * inv0,
+                            pp.half_w + (c0[0] * inv0) * pp.fx,
+                            pp.half_h - (c0[1] * inv0) * pp.fy,
                             -inv0,
                         ];
                         let p1 = [
-                            pp.half_w + c1[0] * pp.fx * inv1,
-                            pp.half_h - c1[1] * pp.fy * inv1,
+                            pp.half_w + (c1[0] * inv1) * pp.fx,
+                            pp.half_h - (c1[1] * inv1) * pp.fy,
                             -inv1,
                         ];
                         let p2 = [
-                            pp.half_w + c2[0] * pp.fx * inv2,
-                            pp.half_h - c2[1] * pp.fy * inv2,
+                            pp.half_w + (c2[0] * inv2) * pp.fx,
+                            pp.half_h - (c2[1] * inv2) * pp.fy,
                             -inv2,
                         ];
                         if exceeds_guard_band(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i)
@@ -1117,18 +1128,18 @@ impl PreparedView {
                                 continue;
                             }
                             let p0 = [
-                                pp.half_w + a.x * pp.fx * inv0,
-                                pp.half_h - a.y * pp.fy * inv0,
+                                pp.half_w + (a.x * inv0) * pp.fx,
+                                pp.half_h - (a.y * inv0) * pp.fy,
                                 -inv0,
                             ];
                             let p1 = [
-                                pp.half_w + b.x * pp.fx * inv1,
-                                pp.half_h - b.y * pp.fy * inv1,
+                                pp.half_w + (b.x * inv1) * pp.fx,
+                                pp.half_h - (b.y * inv1) * pp.fy,
                                 -inv1,
                             ];
                             let p2 = [
-                                pp.half_w + c.x * pp.fx * inv2,
-                                pp.half_h - c.y * pp.fy * inv2,
+                                pp.half_w + (c.x * inv2) * pp.fx,
+                                pp.half_h - (c.y * inv2) * pp.fy,
                                 -inv2,
                             ];
                             if exceeds_guard_band(
@@ -1554,14 +1565,14 @@ impl PreparedView {
                 let inv2 = 1.0 / c2[2];
                 TriSetup::build(
                     vis_id,
-                    pp.half_w + c0[0] * pp.fx * inv0,
-                    pp.half_h - c0[1] * pp.fy * inv0,
+                    pp.half_w + (c0[0] * inv0) * pp.fx,
+                    pp.half_h - (c0[1] * inv0) * pp.fy,
                     -inv0,
-                    pp.half_w + c1[0] * pp.fx * inv1,
-                    pp.half_h - c1[1] * pp.fy * inv1,
+                    pp.half_w + (c1[0] * inv1) * pp.fx,
+                    pp.half_h - (c1[1] * inv1) * pp.fy,
                     -inv1,
-                    pp.half_w + c2[0] * pp.fx * inv2,
-                    pp.half_h - c2[1] * pp.fy * inv2,
+                    pp.half_w + (c2[0] * inv2) * pp.fx,
+                    pp.half_h - (c2[1] * inv2) * pp.fy,
                     -inv2,
                     rw_i,
                     rh_i,
@@ -2402,7 +2413,7 @@ pub(crate) fn apply_cad_cavity_band(
         zm_above: f32,
         r_px: f32,
         has_vertical: bool,
-        persp_fy_out: Option<f32>,
+        persp_fy_out: Option<(f32, f32)>,
         max_dz: f32,
         valley_thresh: f32,
         valley_gain: f32,
@@ -2416,12 +2427,12 @@ pub(crate) fn apply_cad_cavity_band(
             return;
         }
         let (dp, dm, max_abs) = match persp_fy_out {
-            Some(fy_out) => {
-                let zc_s = zc.max(1e-12);
-                let zp_s = zp_below.max(1e-12);
-                let zm_s = zm_above.max(1e-12);
-                let dp_lin = ((zc_s - zp_s) / zc_s) * fy_out;
-                let dm_lin = ((zc_s - zm_s) / zc_s) * fy_out;
+            Some((fy_out, inv_zc_fy)) => {
+                let zc_s = zc.max(f32::MIN_POSITIVE);
+                let zp_s = zp_below.max(f32::MIN_POSITIVE);
+                let zm_s = zm_above.max(f32::MIN_POSITIVE);
+                let dp_lin = (zc_s - zp_s) * inv_zc_fy;
+                let dm_lin = (zc_s - zm_s) * inv_zc_fy;
                 let max_lin = dp_lin.abs().max(dm_lin.abs());
                 let dp_inv = (zc_s / zp_s - 1.0) * fy_out;
                 let dm_inv = (zc_s / zm_s - 1.0) * fy_out;
@@ -2481,23 +2492,24 @@ pub(crate) fn apply_cad_cavity_band(
             if !zc.is_finite() {
                 continue;
             }
+            let persp_px = persp_fy_out.map(|fy| (fy, fy / zc.max(f32::MIN_POSITIVE)));
             let mut valley = 0.0f32;
             let mut ridge = 0.0f32;
 
-            pair_contrib(zc, cur_row[x + 2], cur_row[x - 2], 2.0, false, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+            pair_contrib(zc, cur_row[x + 2], cur_row[x - 2], 2.0, false, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
             if let (Some(rp2), Some(rm2)) = (row_p2, row_m2) {
-                pair_contrib(zc, rp2[x], rm2[x], 2.0, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp2[x + 2], rm2[x - 2], 2.828_427_1, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp2[x - 2], rm2[x + 2], 2.828_427_1, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x], rm2[x], 2.0, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x + 2], rm2[x - 2], 2.828_427_1, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x - 2], rm2[x + 2], 2.828_427_1, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
             }
 
-            pair_contrib(zc, cur_row[x + 5], cur_row[x - 5], 5.0, false, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+            pair_contrib(zc, cur_row[x + 5], cur_row[x - 5], 5.0, false, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             if let (Some(rp5), Some(rm5)) = (row_p5, row_m5) {
-                pair_contrib(zc, rp5[x], rm5[x], 5.0, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp5[x], rm5[x], 5.0, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             }
             if let (Some(rp4), Some(rm4)) = (row_p4, row_m4) {
-                pair_contrib(zc, rp4[x + 4], rm4[x - 4], 5.656_854_2, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp4[x - 4], rm4[x + 4], 5.656_854_2, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp4[x + 4], rm4[x - 4], 5.656_854_2, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp4[x - 4], rm4[x + 4], 5.656_854_2, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             }
 
             if valley > 1e-4 || ridge > 1e-4 {
@@ -2527,17 +2539,18 @@ pub(crate) fn apply_cad_cavity_band(
                     continue;
                 }
                 let x_i = x as isize;
+                let persp_px = persp_fy_out.map(|fy| (fy, fy / zc.max(f32::MIN_POSITIVE)));
                 let mut valley = 0.0f32;
                 let mut ridge = 0.0f32;
                 for &(dx, dy, r_px, has_v) in &INNER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, has_v, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                    pair_contrib(zc, zp, zm, r_px, has_v, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
                 }
                 for &(dx, dy, r_px, has_v) in &OUTER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, has_v, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                    pair_contrib(zc, zp, zm, r_px, has_v, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
                 }
                 if valley > 1e-4 || ridge > 1e-4 {
                     let ao = 1.0 - 0.34 * fmin(valley, 1.0);
@@ -2971,14 +2984,36 @@ pub fn render_blueprint_sheet(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let avail_threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let can_parallel = avail_threads > 1;
+    let row_bytes = total_w * 3;
+    let num_bands = ph.div_ceil(tile_out);
+    let use_parallel_panels = can_parallel && pw * ph <= 1024 * 1024 && num_bands >= 2;
+
+    // For large streaming BVH4 blueprints (> 1024x1024), use 64-row windows (8x fewer thread spawns, Opt #2).
+    let stream_band_h = if use_bvh4 && !use_parallel_panels {
+        64usize.min(ph).max(1)
+    } else {
+        tile_out
+    };
+    let stream_num_bands = ph.div_ceil(stream_band_h);
+
     let mut encoder = StreamingPngEncoder::new(total_w as u32, total_h as u32, opts.background)?;
-    let band_px = total_w * tile_out;
-    let mut rgb_ring = if opts.cavity {
+    let band_px = if use_parallel_panels {
+        0
+    } else {
+        total_w * stream_band_h
+    };
+    let mut rgb_ring = if band_px == 0 {
+        Vec::new()
+    } else if opts.cavity {
         vec![vec![0u8; band_px * 3], vec![0u8; band_px * 3]]
     } else {
         vec![vec![0u8; band_px * 3]]
     };
-    let mut z_ring = if opts.cavity {
+    let mut z_ring = if band_px > 0 && opts.cavity {
         vec![
             vec![f32::INFINITY; band_px],
             vec![f32::INFINITY; band_px],
@@ -3032,15 +3067,6 @@ pub fn render_blueprint_sheet(
         badge_size_px(&panel_labels[3], title_size, FontWeight::Bold, 8, 4),
     ];
     let (dims_bw, dims_bh) = badge_size_px(&dims_text, footer_size, FontWeight::Bold, 8, 4);
-
-    let avail_threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let can_parallel = avail_threads > 1;
-    let row_bytes = total_w * 3;
-
-    let num_bands = ph.div_ceil(tile_out);
-    let use_parallel_panels = can_parallel && pw * ph <= 1024 * 1024 && num_bands >= 2;
 
     for row_pair in 0..2 {
         let cam_l = &resolved[row_pair * 2];
@@ -3228,7 +3254,7 @@ pub fn render_blueprint_sheet(
             let cur_z_s = cur_band % 3;
             let cur_rgb_s = if opts.cavity { cur_band % 2 } else { 0 };
             let out_h = h_ring[cur_z_s];
-            let local_y0 = cur_band * tile_out;
+            let local_y0 = cur_band * stream_band_h;
 
             if opts.cavity {
                 let prev_z = if has_prev {
@@ -3302,11 +3328,11 @@ pub fn render_blueprint_sheet(
             Ok(())
         };
 
-        for band in 0..num_bands {
+        for band in 0..stream_num_bands {
             let z_s = band % 3;
             let rgb_s = if opts.cavity { band % 2 } else { 0 };
-            let local_y0 = band * tile_out;
-            let out_h = (ph - local_y0).min(tile_out);
+            let local_y0 = band * stream_band_h;
+            let out_h = (ph - local_y0).min(stream_band_h);
             match &pair_backend {
                 PairBackend::Raster { left, right } => {
                     left.advance_active(scene, band, &mut active_left);
@@ -3360,10 +3386,10 @@ pub fn render_blueprint_sheet(
             }
         }
 
-        if opts.cavity && num_bands >= 1 {
-            let last = num_bands - 1;
+        if opts.cavity && stream_num_bands >= 1 {
+            let last = stream_num_bands - 1;
             flush_pair_band(
-                &mut encoder, &mut rgb_ring, &z_ring, &h_ring, last, num_bands >= 2, false,
+                &mut encoder, &mut rgb_ring, &z_ring, &h_ring, last, stream_num_bands >= 2, false,
             )?;
         }
     }

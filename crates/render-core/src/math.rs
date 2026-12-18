@@ -180,12 +180,9 @@ impl Affine3MF {
             return Err(format!("Expected 12 floats in 3MF transform, got {count}"));
         }
         let tf = Self { m };
-        // Scale-invariant invertibility check so valid tiny/huge uniform scales (e.g. diag(1e-7))
-        // are accepted while genuinely singular matrices are rejected.
-        let r0 = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-        let r1 = (m[3] * m[3] + m[4] * m[4] + m[5] * m[5]).sqrt();
-        let r2 = (m[6] * m[6] + m[7] * m[7] + m[8] * m[8]).sqrt();
-        let scale_norm = r0.max(r1).max(r2);
+        // Scale-invariant invertibility check using L-infinity norm so extreme uniform scales
+        // (e.g. diag(1e-160) or diag(1e160)) never underflow/overflow squaring (Bug #14).
+        let scale_norm = m[..9].iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
         if !scale_norm.is_finite() || scale_norm == 0.0 {
             return Err("Degenerate (singular) 3MF transform matrix".to_string());
         }

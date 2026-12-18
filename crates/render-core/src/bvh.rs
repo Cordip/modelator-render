@@ -122,11 +122,17 @@ fn aabb_union(a: Aabb, b: Aabb) -> Aabb {
     }
 }
 
-/// Conservatively pad a scene-relative `f32` AABB by a few ULPs so `f64 -> f32` bound narrowing
-/// never shrinks a box inside its contained vertices.
+/// Conservatively pad a scene-relative `f32` AABB using both coordinate magnitude and box extent
+/// so planar boxes passing through `0.0` (exact scene center) never collapse to zero thickness
+/// when subtracted from distant ray origins (Bug #3).
 #[inline(always)]
 fn pad_aabb_ulp(a: Aabb) -> Aabb {
-    let pad = |v: f32| v.abs() * 1e-5 + f32::MIN_POSITIVE;
+    let ext = (a.max.x - a.min.x)
+        .max(a.max.y - a.min.y)
+        .max(a.max.z - a.min.z)
+        .max(0.0);
+    let floor_pad = ext * 1e-5 + f32::MIN_POSITIVE;
+    let pad = |v: f32| (v.abs() * 1e-5).max(floor_pad);
     Aabb {
         min: Vec3::new(
             a.min.x - pad(a.min.x),
@@ -459,8 +465,8 @@ struct RayDirCtx {
 impl RayDirCtx {
     #[inline(always)]
     fn from_dir(dir_f64: [f64; 3]) -> Self {
-        let dir_len_f64 =
-            (dir_f64[0] * dir_f64[0] + dir_f64[1] * dir_f64[1] + dir_f64[2] * dir_f64[2]).sqrt();
+        // L1 norm avoids per-ray `sqrt()` while remaining an O(1) upper bound on `||dir||_2`.
+        let dir_len_f64 = dir_f64[0].abs() + dir_f64[1].abs() + dir_f64[2].abs();
         let mut inv_dir = [F32x4::splat(0.0); 3];
         let mut axis_mode = [0u8; 3];
         for k in 0..3 {
@@ -529,14 +535,17 @@ impl Bvh4 {
     /// Build a 4-wide SIMD BVH in scene-relative coordinates over all triangles in `scene`.
     pub fn build(scene: &Scene) -> Option<Self> {
         let t_len = scene.indices.len();
-        if t_len == 0 || t_len >= (CHILD_LEAF_BIT as usize) {
+        if t_len == 0 || t_len >= (1usize << 30) {
             return None;
         }
 
         let origin_offset = scene.aabb.center_f64();
         let verts = &scene.vertices;
-        let mut prims: Vec<BuildPrim> = Vec::with_capacity(t_len);
-        for (ti, &[i0, i1, i2]) in scene.indices.iter().enumerate() {
+        let avail = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
+        let build_prim_for = |ti: usize, [i0, i1, i2]: [u32; 3]| -> BuildPrim {
             let v0 = verts[i0 as usize];
             let v1 = verts[i1 as usize];
             let v2 = verts[i2 as usize];
@@ -570,16 +579,46 @@ impl Bvh4 {
                 (min.y + max.y) * 0.5,
                 (min.z + max.z) * 0.5,
             ];
-            prims.push(BuildPrim {
+            BuildPrim {
                 aabb: Aabb { min, max },
                 centroid,
                 tri_idx: ti as u32,
-            });
-        }
+            }
+        };
 
-        let avail = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let mut prims: Vec<BuildPrim> = if avail > 1 && t_len >= 65_536 {
+            let n_threads = avail.min(16);
+            let chunk_size = t_len.div_ceil(n_threads);
+            let mut out = vec![
+                BuildPrim {
+                    aabb: Aabb::empty(),
+                    centroid: [0.0; 3],
+                    tri_idx: 0,
+                };
+                t_len
+            ];
+            thread::scope(|s| {
+                for (ci, (dst_chunk, idx_chunk)) in out
+                    .chunks_mut(chunk_size)
+                    .zip(scene.indices.chunks(chunk_size))
+                    .enumerate()
+                {
+                    let base_ti = ci * chunk_size;
+                    s.spawn(move || {
+                        for (off, (dst, &tri)) in dst_chunk.iter_mut().zip(idx_chunk.iter()).enumerate() {
+                            *dst = build_prim_for(base_ti + off, tri);
+                        }
+                    });
+                }
+            });
+            out
+        } else {
+            let mut out = Vec::with_capacity(t_len);
+            for (ti, &tri) in scene.indices.iter().enumerate() {
+                out.push(build_prim_for(ti, tri));
+            }
+            out
+        };
         let par_depth = if avail >= 8 && t_len >= 65_536 {
             3
         } else if avail >= 4 && t_len >= 32_768 {
@@ -599,6 +638,8 @@ impl Bvh4 {
         let mut nodes = Vec::with_capacity(est_nodes);
         let mut leaves = Vec::with_capacity(est_leaves);
         let root = collapse_to_bvh4(&bvh2, 0, &mut nodes, &mut leaves);
+        nodes.shrink_to_fit();
+        leaves.shrink_to_fit();
 
         Some(Self {
             origin_offset,
@@ -678,21 +719,21 @@ impl Bvh4 {
                     let v1w = verts[i1 as usize];
                     let v2w = verts[i2 as usize];
 
-                    // Scene-relative f64 vertices preserve full precision at X=2^24 and scales 1e-7..1e11.
+                    // Bit-exact f64 edges directly from f32 world vertices (saves 6 f64 subs/tri, Opt #1).
                     let v0 = [
                         v0w[0] as f64 - offset[0],
                         v0w[1] as f64 - offset[1],
                         v0w[2] as f64 - offset[2],
                     ];
                     let e1 = [
-                        (v1w[0] as f64 - offset[0]) - v0[0],
-                        (v1w[1] as f64 - offset[1]) - v0[1],
-                        (v1w[2] as f64 - offset[2]) - v0[2],
+                        v1w[0] as f64 - v0w[0] as f64,
+                        v1w[1] as f64 - v0w[1] as f64,
+                        v1w[2] as f64 - v0w[2] as f64,
                     ];
                     let e2 = [
-                        (v2w[0] as f64 - offset[0]) - v0[0],
-                        (v2w[1] as f64 - offset[1]) - v0[1],
-                        (v2w[2] as f64 - offset[2]) - v0[2],
+                        v2w[0] as f64 - v0w[0] as f64,
+                        v2w[1] as f64 - v0w[1] as f64,
+                        v2w[2] as f64 - v0w[2] as f64,
                     ];
                     let max_e = e1[0]
                         .abs()
@@ -705,47 +746,83 @@ impl Bvh4 {
                         continue;
                     }
 
-                    // Scale-normalized edges prevent underflow at 1e-7 and overflow at 1e11 (B3).
-                    let inv_scale = 1.0 / max_e;
-                    let s1 = [e1[0] * inv_scale, e1[1] * inv_scale, e1[2] * inv_scale];
-                    let s2 = [e2[0] * inv_scale, e2[1] * inv_scale, e2[2] * inv_scale];
-
-                    let pvec = [
-                        dir[1] * s2[2] - dir[2] * s2[1],
-                        dir[2] * s2[0] - dir[0] * s2[2],
-                        dir[0] * s2[1] - dir[1] * s2[0],
-                    ];
-                    let det = s1[0] * pvec[0] + s1[1] * pvec[1] + s1[2] * pvec[2];
-                    let det_tol = 1e-15 * dir_len;
-                    if backface_culling {
-                        if det <= det_tol {
+                    // Fast unscaled f64 Möller-Trumbore for normal f64 scales (1e-100..1e100) avoids
+                    // 1 f64 division + 9 f64 muls per tri, falling back to scale-normalized only at
+                    // extreme exponents (Opt #1 + B3 + B4).
+                    let t = if max_e > 1e-100 && max_e < 1e100 {
+                        let pvec = [
+                            dir[1] * e2[2] - dir[2] * e2[1],
+                            dir[2] * e2[0] - dir[0] * e2[2],
+                            dir[0] * e2[1] - dir[1] * e2[0],
+                        ];
+                        let det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+                        let det_tol = 1e-15 * dir_len * (max_e * max_e);
+                        if backface_culling {
+                            if det <= det_tol {
+                                continue;
+                            }
+                        } else if det.abs() <= det_tol {
                             continue;
                         }
-                    } else if det.abs() <= det_tol {
-                        continue;
-                    }
-
-                    let inv_det = 1.0 / det;
-                    let tvec = [
-                        (orig_rel_f64[0] - v0[0]) * inv_scale,
-                        (orig_rel_f64[1] - v0[1]) * inv_scale,
-                        (orig_rel_f64[2] - v0[2]) * inv_scale,
-                    ];
-                    let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
-                    // Exact barycentric bounds with ZERO fixed exterior bloat (B4).
-                    if !(0.0..=1.0).contains(&u) {
-                        continue;
-                    }
-                    let qvec = [
-                        tvec[1] * s1[2] - tvec[2] * s1[1],
-                        tvec[2] * s1[0] - tvec[0] * s1[2],
-                        tvec[0] * s1[1] - tvec[1] * s1[0],
-                    ];
-                    let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
-                    if v < 0.0 || u + v > 1.0 {
-                        continue;
-                    }
-                    let t = (s2[0] * qvec[0] + s2[1] * qvec[1] + s2[2] * qvec[2]) * inv_det * max_e;
+                        let inv_det = 1.0 / det;
+                        let tvec = [
+                            orig_rel_f64[0] - v0[0],
+                            orig_rel_f64[1] - v0[1],
+                            orig_rel_f64[2] - v0[2],
+                        ];
+                        let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+                        if !(0.0..=1.0).contains(&u) {
+                            continue;
+                        }
+                        let qvec = [
+                            tvec[1] * e1[2] - tvec[2] * e1[1],
+                            tvec[2] * e1[0] - tvec[0] * e1[2],
+                            tvec[0] * e1[1] - tvec[1] * e1[0],
+                        ];
+                        let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
+                        if v < 0.0 || u + v > 1.0 {
+                            continue;
+                        }
+                        (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det
+                    } else {
+                        let inv_scale = 1.0 / max_e;
+                        let s1 = [e1[0] * inv_scale, e1[1] * inv_scale, e1[2] * inv_scale];
+                        let s2 = [e2[0] * inv_scale, e2[1] * inv_scale, e2[2] * inv_scale];
+                        let pvec = [
+                            dir[1] * s2[2] - dir[2] * s2[1],
+                            dir[2] * s2[0] - dir[0] * s2[2],
+                            dir[0] * s2[1] - dir[1] * s2[0],
+                        ];
+                        let det = s1[0] * pvec[0] + s1[1] * pvec[1] + s1[2] * pvec[2];
+                        let det_tol = 1e-15 * dir_len;
+                        if backface_culling {
+                            if det <= det_tol {
+                                continue;
+                            }
+                        } else if det.abs() <= det_tol {
+                            continue;
+                        }
+                        let inv_det = 1.0 / det;
+                        let tvec = [
+                            (orig_rel_f64[0] - v0[0]) * inv_scale,
+                            (orig_rel_f64[1] - v0[1]) * inv_scale,
+                            (orig_rel_f64[2] - v0[2]) * inv_scale,
+                        ];
+                        let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+                        if !(0.0..=1.0).contains(&u) {
+                            continue;
+                        }
+                        let qvec = [
+                            tvec[1] * s1[2] - tvec[2] * s1[1],
+                            tvec[2] * s1[0] - tvec[0] * s1[2],
+                            tvec[0] * s1[1] - tvec[1] * s1[0],
+                        ];
+                        let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
+                        if v < 0.0 || u + v > 1.0 {
+                            continue;
+                        }
+                        (s2[0] * qvec[0] + s2[1] * qvec[1] + s2[2] * qvec[2]) * inv_det * max_e
+                    };
                     if t >= t_min_d && (t < t_best_d || (t == t_best_d && ti < hit_tri)) {
                         t_best_d = t;
                         hit_tri = ti;
@@ -778,7 +855,13 @@ impl Bvh4 {
             );
 
             let t_enter = tmin_x.max(tmin_y).max(tmin_z).max(tmin4);
-            let t_exit = tmax_x.min(tmax_y).min(tmax_z).min(F32x4::splat(t_limit));
+            let t_exit_raw = tmax_x.min(tmax_y).min(tmax_z);
+            // Thiago Ize conservative `t_exit` rounding expansion (NaN-free for +/-Inf and negative t, Bug #3).
+            let t_exit_pad = t_exit_raw
+                .mul(F32x4::splat(1.0 + 4e-6))
+                .max(t_exit_raw.mul(F32x4::splat(1.0 - 4e-6)))
+                .add(F32x4::splat(f32::MIN_POSITIVE));
+            let t_exit = t_exit_pad.min(F32x4::splat(t_limit));
             let mask = t_enter.cmple(t_exit).movemask();
             if mask == 0 {
                 continue;

@@ -170,9 +170,8 @@ def render_3mf_bytes(
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` archive directly from in-memory bytes (``Model3MF.bytes``)."""
     view_list = _validate_views_arg(views)
-    payload = data if isinstance(data, bytes) else bytes(data)
     return _native.render_3mf_bytes(
-        payload,
+        data,
         views=view_list,
         width=width,
         height=height,

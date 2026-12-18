@@ -47,19 +47,24 @@ fn f32_sort_key(v: f32) -> u32 {
     }
 }
 
-/// 20-bit Morton code: 7 bits X, 7 bits Y, 6 bits Z -> fits in 2 passes of 10-bit LSD radix sort.
+/// Branchless 6-bit spread (inserts 2 zero bits between consecutive bits).
+#[inline(always)]
+fn spread_bits6(v: u32) -> u32 {
+    let mut x = v & 0x3F;
+    x = (x | (x << 8)) & 0x0000_F00F;
+    x = (x | (x << 4)) & 0x000C_30C3;
+    x = (x | (x << 2)) & 0x0024_9249;
+    x
+}
+
+/// Branchless 20-bit Morton code: 7 bits X, 7 bits Y, 6 bits Z -> fits in 2 passes of 10-bit LSD radix sort.
 #[inline(always)]
 fn morton20(x: u32, y: u32, z: u32) -> u32 {
-    let mut code = 0u32;
-    for b in 0..6 {
-        code |= ((x >> b) & 1) << (3 * b);
-        code |= ((y >> b) & 1) << (3 * b + 1);
-        code |= ((z >> b) & 1) << (3 * b + 2);
-    }
-    // Top bits of X and Y (bit 6).
-    code |= ((x >> 6) & 1) << 18;
-    code |= ((y >> 6) & 1) << 19;
-    code
+    spread_bits6(x)
+        | (spread_bits6(y) << 1)
+        | (spread_bits6(z) << 2)
+        | (((x >> 6) & 1) << 18)
+        | (((y >> 6) & 1) << 19)
 }
 
 /// Fast 2-pass 10-bit LSD radix sort of `(morton20_key, tri_idx)` pairs.
@@ -290,6 +295,9 @@ impl MeshletIndex {
                 }
                 radix_sort_morton20(&mut pairs);
                 order.extend(pairs.iter().map(|&(_, idx)| idx));
+            }
+            if order.len() != t_len {
+                return None;
             }
             order
         };

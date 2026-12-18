@@ -25,6 +25,8 @@ ALL_VIEWS: tuple[ViewName, ...] = (
 
 
 def _vec3(v: Vec3Like) -> tuple[float, float, float]:
+    if isinstance(v, (str, bytes, bytearray)):
+        raise TypeError(f"Expected 3D numeric sequence [x, y, z], got {type(v).__name__}")
     if len(v) != 3:
         raise ValueError(f"Expected 3D vector [x, y, z], got length {len(v)}")
     return (float(v[0]), float(v[1]), float(v[2]))

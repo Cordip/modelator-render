@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
@@ -102,6 +103,62 @@ impl<R: Read> Read for LimitedReader<R> {
     }
 }
 
+/// Per-event bounded `BufRead` wrapper that enforces `max_event_bytes` *during* streaming
+/// before `quick_xml` can grow its internal event buffer to gigabytes on a malicious giant
+/// XML comment or attribute (Bug #2).
+struct EventBoundedBufRead<R: BufRead> {
+    inner: R,
+    event_bytes: usize,
+    max_event_bytes: usize,
+    label: &'static str,
+}
+
+impl<R: BufRead> EventBoundedBufRead<R> {
+    fn new(inner: R, max_event_bytes: usize, label: &'static str) -> Self {
+        Self {
+            inner,
+            event_bytes: 0,
+            max_event_bytes,
+            label,
+        }
+    }
+
+    #[inline(always)]
+    fn reset_event(&mut self) {
+        self.event_bytes = 0;
+    }
+}
+
+impl<R: BufRead> Read for EventBoundedBufRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for EventBoundedBufRead<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.event_bytes > self.max_event_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "XML event in {} exceeds maximum allowed size ({} bytes)",
+                    self.label, self.max_event_bytes
+                ),
+            ));
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.event_bytes = self.event_bytes.saturating_add(amt);
+        self.inner.consume(amt);
+    }
+}
+
 #[derive(Default)]
 struct ObjectDef {
     vertices: Vec<[f32; 3]>,
@@ -109,6 +166,8 @@ struct ObjectDef {
     components: Vec<(u32, Affine3MF)>,
     name: Option<String>,
     has_mesh: bool,
+    has_vertices: bool,
+    has_triangles: bool,
     has_components: bool,
 }
 
@@ -163,7 +222,12 @@ pub fn parse_3mf_reader_with_limits<R: Read + Seek>(
         .by_index(entry_idx)
         .map_err(|e| format!("Failed opening .model entry: {e}"))?;
     let limited = LimitedReader::new(file, limits.max_model_xml_bytes, ".model XML");
-    let buf_reader = BufReader::with_capacity(16 * 1024, limited);
+    let buf_cap = limits.max_event_bytes.min(16 * 1024).max(1024);
+    let buf_reader = EventBoundedBufRead::new(
+        BufReader::with_capacity(buf_cap, limited),
+        limits.max_event_bytes,
+        "3MF model",
+    );
 
     parse_model_xml_stream(buf_reader, limits)
 }
@@ -248,7 +312,13 @@ fn parse_rels_start_part<R: Read + Seek>(
         .by_index(rels_idx)
         .map_err(|e| format!("Failed opening _rels/.rels: {e}"))?;
     let limited = LimitedReader::new(file, limits.max_rels_bytes, "_rels/.rels");
-    let mut reader = NsReader::from_reader(BufReader::with_capacity(4 * 1024, limited));
+    let rels_cap = limits.max_event_bytes.min(4 * 1024).max(512);
+    let bounded = EventBoundedBufRead::new(
+        BufReader::with_capacity(rels_cap, limited),
+        limits.max_event_bytes,
+        "_rels/.rels",
+    );
+    let mut reader = NsReader::from_reader(bounded);
     reader.config_mut().check_end_names = true;
     let mut buf = Vec::with_capacity(1024);
     let mut depth: usize = 0;
@@ -256,6 +326,7 @@ fn parse_rels_start_part<R: Read + Seek>(
 
     loop {
         buf.clear();
+        reader.get_mut().reset_event();
         let (ns, event) = reader
             .read_resolved_event_into(&mut buf)
             .map_err(|e| format!("XML parse error in _rels/.rels: {e}"))?;
@@ -350,7 +421,7 @@ fn unit_to_mm_scale(unit: &str) -> Result<f64, String> {
 }
 
 fn parse_model_xml_stream<R: std::io::BufRead>(
-    reader_src: R,
+    reader_src: EventBoundedBufRead<R>,
     limits: ParseLimits,
 ) -> Result<Scene, String> {
     let mut reader = NsReader::from_reader(reader_src);
@@ -361,6 +432,8 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
     let mut stack: Vec<XmlNode> = Vec::with_capacity(16);
     let mut saw_model_root = false;
     let mut saw_model_end = false;
+    let mut saw_resources = false;
+    let mut saw_build = false;
 
     let mut objects: HashMap<u32, ObjectDef> = HashMap::new();
     let mut build_items: Vec<BuildItem> = Vec::new();
@@ -376,6 +449,7 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
 
     loop {
         buf.clear();
+        reader.get_mut().reset_event();
         let (ns, event) = match reader.read_resolved_event_into(&mut buf) {
             Ok(v) => v,
             Err(e) => {
@@ -401,6 +475,8 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                     &stack,
                     &mut saw_model_root,
                     saw_model_end,
+                    &mut saw_resources,
+                    &mut saw_build,
                     &mut unit_scale,
                     &mut current_obj_id,
                     &mut current_obj,
@@ -422,6 +498,8 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                     &stack,
                     &mut saw_model_root,
                     saw_model_end,
+                    &mut saw_resources,
+                    &mut saw_build,
                     &mut unit_scale,
                     &mut current_obj_id,
                     &mut current_obj,
@@ -641,6 +719,8 @@ fn handle_open_element(
     stack: &[XmlNode],
     saw_model_root: &mut bool,
     saw_model_end: bool,
+    saw_resources: &mut bool,
+    saw_build: &mut bool,
     unit_scale: &mut f64,
     current_obj_id: &mut Option<u32>,
     current_obj: &mut Option<ObjectDef>,
@@ -709,6 +789,10 @@ fn handle_open_element(
             if parent != Some(XmlNode::Model) {
                 return Err("<resources> is only valid directly inside <model>".to_string());
             }
+            if *saw_resources {
+                return Err("3MF <model> contains duplicate <resources> element".to_string());
+            }
+            *saw_resources = true;
             Ok(XmlNode::Resources)
         }
         b"object" => {
@@ -805,11 +889,29 @@ fn handle_open_element(
             if parent != Some(XmlNode::Mesh) {
                 return Err("<vertices> is only valid directly inside <mesh>".to_string());
             }
+            if let Some(obj) = current_obj.as_mut() {
+                if obj.has_vertices {
+                    return Err(format!(
+                        "3MF object '{}' <mesh> contains duplicate <vertices> element",
+                        current_obj_id.unwrap_or(0)
+                    ));
+                }
+                obj.has_vertices = true;
+            }
             Ok(XmlNode::Vertices)
         }
         b"triangles" => {
             if parent != Some(XmlNode::Mesh) {
                 return Err("<triangles> is only valid directly inside <mesh>".to_string());
+            }
+            if let Some(obj) = current_obj.as_mut() {
+                if obj.has_triangles {
+                    return Err(format!(
+                        "3MF object '{}' <mesh> contains duplicate <triangles> element",
+                        current_obj_id.unwrap_or(0)
+                    ));
+                }
+                obj.has_triangles = true;
             }
             Ok(XmlNode::Triangles)
         }
@@ -897,6 +999,10 @@ fn handle_open_element(
             if parent != Some(XmlNode::Model) {
                 return Err("<build> is only valid directly inside <model>".to_string());
             }
+            if *saw_build {
+                return Err("3MF <model> contains duplicate <build> element".to_string());
+            }
+            *saw_build = true;
             Ok(XmlNode::Build)
         }
         b"item" => {
@@ -1147,15 +1253,18 @@ fn is_closed_oriented_model(vertices: &[[f32; 3]], tris: &[[u32; 3]], v_base: u3
             }
         }
 
-        let ax = p0[0] as f64;
-        let ay = p0[1] as f64;
-        let az = p0[2] as f64;
-        let bx = p1[0] as f64;
-        let by = p1[1] as f64;
-        let bz = p1[2] as f64;
-        let cx = p2[0] as f64;
-        let cy = p2[1] as f64;
-        let cz = p2[2] as f64;
+        // Translate relative to part-local origin to avoid catastrophic cancellation in signed
+        // volume on high-offset closed meshes (Bug #7).
+        let orig = vertices[0];
+        let ax = p0[0] as f64 - orig[0] as f64;
+        let ay = p0[1] as f64 - orig[1] as f64;
+        let az = p0[2] as f64 - orig[2] as f64;
+        let bx = p1[0] as f64 - orig[0] as f64;
+        let by = p1[1] as f64 - orig[1] as f64;
+        let bz = p1[2] as f64 - orig[2] as f64;
+        let cx = p2[0] as f64 - orig[0] as f64;
+        let cy = p2[1] as f64 - orig[1] as f64;
+        let cz = p2[2] as f64 - orig[2] as f64;
         signed_vol6 += ax * (by * cz - bz * cy)
             + ay * (bz * cx - bx * cz)
             + az * (bx * cy - by * cx);
@@ -1244,8 +1353,9 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
     if scene.is_empty() || scene.parts.is_empty() {
         return Err("Cannot export empty scene to 3MF".to_string());
     }
+    scene.validate_structure()?;
 
-    // Pre-validate part spans and names before writing anything.
+    // Pre-validate part spans, finite vertices, triangle bounds, and names before writing anything (Bug #12).
     let mut part_types: Vec<&'static str> = Vec::with_capacity(scene.parts.len());
     let mut escaped_names: Vec<Option<String>> = Vec::with_capacity(scene.parts.len());
     for (idx, part) in scene.parts.iter().enumerate() {
@@ -1258,8 +1368,32 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
         }
         let tri_slice = &scene.indices[part.tri_start..part.tri_end];
         let vert_slice = &scene.vertices[part.vert_start..part.vert_end];
+        for (vi, &[x, y, z]) in vert_slice.iter().enumerate() {
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(format!(
+                    "Part {idx} vertex {vi} has non-finite coordinate [{x}, {y}, {z}]"
+                ));
+            }
+        }
         let v_base = u32::try_from(part.vert_start)
             .map_err(|_| format!("Part {idx} vertex offset exceeds u32::MAX"))?;
+        let local_vlen = vert_slice.len() as u32;
+        for (ti, &[i0, i1, i2]) in tri_slice.iter().enumerate() {
+            let a = i0
+                .checked_sub(v_base)
+                .ok_or_else(|| format!("Part {idx} triangle {ti} index below vert_start"))?;
+            let b = i1
+                .checked_sub(v_base)
+                .ok_or_else(|| format!("Part {idx} triangle {ti} index below vert_start"))?;
+            let c = i2
+                .checked_sub(v_base)
+                .ok_or_else(|| format!("Part {idx} triangle {ti} index below vert_start"))?;
+            if a >= local_vlen || b >= local_vlen || c >= local_vlen {
+                return Err(format!(
+                    "Part {idx} triangle {ti} references vertex outside part span"
+                ));
+            }
+        }
         let obj_type = if is_closed_oriented_model(vert_slice, tri_slice, v_base) {
             "model"
         } else {
@@ -1274,7 +1408,9 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
     }
 
     let mut zf = ZipWriter::new(writer);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(scene.triangle_count() > 40_000_000);
 
     zf.start_file("[Content_Types].xml", opts)
         .map_err(|e| format!("3MF zip error: {e}"))?;
@@ -1439,11 +1575,13 @@ pub fn export_3mf_file(scene: &Scene, path: &Path, verify: bool) -> Result<(), S
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model.3mf");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_path = parent.join(format!(".{stem}.{pid}.{nanos}.tmp"));
+    let tmp_path = parent.join(format!(".{stem}.{pid}.{nanos}.{seq}.tmp"));
 
     let write_res = (|| -> Result<(), String> {
         let mut f = std::fs::OpenOptions::new()

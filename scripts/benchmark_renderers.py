@@ -144,11 +144,13 @@ def _load_scene_worker(scene_name: str):
                 raise ValueError(
                     f"Ultra binary size mismatch: expected {expected_bytes} bytes, got {len(data)}"
                 )
-            sc = mr.Scene.from_buffers(
-                memoryview(data)[:offset].cast("f"),
-                memoryview(data)[offset:].cast("I"),
-                name="Siege dreadnought 20M",
-            )
+            with memoryview(data) as mv:
+                with mv[:offset].cast("f") as v_view, mv[offset:].cast("I") as t_view:
+                    sc = mr.Scene.from_buffers(
+                        v_view,
+                        t_view,
+                        name="Siege dreadnought 20M",
+                    )
         load_ms = (time.perf_counter() - t0) * 1000.0
     else:
         raise ValueError(f"Unknown scene '{scene_name}'")

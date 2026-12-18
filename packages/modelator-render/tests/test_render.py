@@ -1509,3 +1509,276 @@ def test_regression_s2_coplanar_equal_z_determinism() -> None:
         assert terracotta == 0, f"S2 ({backend}): higher-index part 1 beat lower-index part 0 on {terracotta} px!"
 
 
+def test_regression_bug1_1e36_perspective_and_bug3_telephoto_planar_bvh4() -> None:
+    """Clean-context audit regressions:
+    - Bug #1: 1e36 scale perspective render at 1024x1024 must NOT overflow `c[0] * pp.fx` into
+      full-screen corrupted garbage in `raster`.
+    - Bug #3: 40x40 planar mesh at scene center (`x = 0`) viewed from distance `1e6` (`fov=0.002`)
+      must NOT drop >8% of pixels in `bvh4`."""
+    # Bug #1
+    sc_huge = Scene.from_mesh(*mr.models.make_box(0.0, 1e36, 0.0, 1e36, 0.0, 1e36))
+    cam_p = Camera.orbit(35.0, 25.0, projection="perspective")
+    r_png = sc_huge.render_camera(cam_p, width=1024, height=1024, ssaa=1, cavity=False, backend="raster")
+    b_png = sc_huge.render_camera(cam_p, width=1024, height=1024, ssaa=1, cavity=False, backend="bvh4")
+    _, _, r_rgb = decode_png_rgb(r_png)
+    _, _, b_rgb = decode_png_rgb(b_png)
+    r_cnt = count_non_bg(r_rgb)
+    b_cnt = count_non_bg(b_rgb)
+    assert r_cnt < 1024 * 1024, "Bug #1: raster filled 100% of frame with Inf-clipped garbage!"
+    assert abs(r_cnt - b_cnt) <= 1024 * 1024 * 0.02, f"Bug #1: raster ({r_cnt}) diverged from bvh4 ({b_cnt})"
+
+    # Bug #3
+    n = 40
+    verts: list[list[float]] = []
+    tris: list[list[int]] = []
+    for iz in range(n + 1):
+        for iy in range(n + 1):
+            verts.append([0.0, -10.0 + 20.0 * iy / n, -10.0 + 20.0 * iz / n])
+    for iz in range(n):
+        for iy in range(n):
+            a = iz * (n + 1) + iy
+            b = a + 1
+            c = a + (n + 1)
+            d = c + 1
+            tris.append([a, b, d])
+            tris.append([a, d, c])
+    plane = Scene.from_mesh(verts, tris)
+    cam_tele = Camera.look_at((-1e6, -1e6, 1e6), (0.0, 0.0, 0.0), fov_deg=0.002)
+    rp = plane.render_camera(cam_tele, width=256, height=256, ssaa=1, cavity=False, backend="raster")
+    bp = plane.render_camera(cam_tele, width=256, height=256, ssaa=1, cavity=False, backend="bvh4")
+    _, _, r_prgb = decode_png_rgb(rp)
+    _, _, b_prgb = decode_png_rgb(bp)
+    rc = count_non_bg(r_prgb)
+    bc = count_non_bg(b_prgb)
+    assert rc > 3000
+    assert abs(rc - bc) <= 50, f"Bug #3: BVH4 dropped planar pixels at 1e6 telephoto ({bc} vs raster {rc})"
+
+
+def test_regression_bug4_bytes_type_error_and_bug9_buffer_validation() -> None:
+    """Clean-context audit regressions:
+    - Bug #4: Scene.from_3mf_bytes(123) and mr.render_3mf_bytes(123) raise TypeError (not bytes(123)!).
+    - Bug #9: Scene.from_mesh with big-endian float64 memoryview (`>d`) falls back cleanly;
+      Scene.from_buffers rejects non-C-contiguous, 3D, wrong-format, non-buffer, and wrong-endian."""
+    import array
+    import ctypes
+    import sys
+
+    with pytest.raises(TypeError):
+        Scene.from_3mf_bytes(123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        mr.render_3mf_bytes(123)  # type: ignore[arg-type]
+
+    # Bug #9: non-native float64 ctypes array (`>d`) falls back cleanly in Scene.from_mesh without
+    # triggering "Non-native byte order" error; memoryview(`>d`) also bypasses endian rejection.
+    row_be = ctypes.c_double.__ctype_be__ * 3
+    be_2d = (row_be * 3)(row_be(0.0, 0.0, 0.0), row_be(10.0, 0.0, 0.0), row_be(0.0, 0.0, 10.0))
+    sc_fb = Scene.from_mesh(be_2d, [[0, 1, 2]])
+    assert sc_fb.triangle_count == 1
+    with pytest.raises(NotImplementedError):
+        Scene.from_mesh(memoryview(be_2d), [[0, 1, 2]])
+
+    # Scene.from_buffers negative cases
+    vf = array.array("f", [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 10.0])
+    ti = array.array("I", [0, 1, 2])
+    with pytest.raises(ValueError, match="C-contiguous"):
+        Scene.from_buffers(memoryview(vf)[::2], ti)
+    mv3d = memoryview(array.array("f", [0.0] * 18)).cast("B").cast("f", shape=(2, 3, 3))
+    with pytest.raises(ValueError, match="1D or 2D"):
+        Scene.from_buffers(mv3d, ti)
+    with pytest.raises(ValueError):
+        Scene.from_buffers(array.array("d", [0.0] * 9), ti)
+    with pytest.raises(ValueError):
+        Scene.from_buffers(vf, array.array("i", [0, 1, 2]))
+    with pytest.raises(ValueError):
+        Scene.from_buffers([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ti)
+    wrong_u32 = ctypes.c_uint32.__ctype_be__ if sys.byteorder == "little" else ctypes.c_uint32.__ctype_le__
+    with pytest.raises(ValueError, match="byte order"):
+        Scene.from_buffers(vf, memoryview((wrong_u32 * 3)(0, 1, 2)))
+
+
+def test_regression_bug5_micro_1e10_bug7_high_offset_3mf_and_bug8_tilted_zfight() -> None:
+    """Clean-context audit regressions:
+    - Bug #5: 1e-10 mm micro-box renders non-blank in perspective Orbit & FocusBox; point FocusBox works.
+    - Bug #7: high-offset thin closed cylinder exports as type="model".
+    - Bug #8: tilted 2mm patch 0.01mm above 100mm face caught by detect_z_fighting; include_same_part=True."""
+    import math
+    import zipfile
+
+    # Bug #5
+    s = 1e-10
+    sc_micro = Scene.from_mesh(*mr.models.make_box(0.0, s, 0.0, s, 0.0, s))
+    for cam in (
+        Camera.orbit(35.0, 25.0, projection="perspective"),
+        Camera.focus_box((0.0, 0.0, 0.0), (s, s, s), projection="perspective"),
+    ):
+        png = sc_micro.render_camera(cam, width=64, height=64, ssaa=2, cavity=True)
+        _, _, rgb = decode_png_rgb(png)
+        assert count_non_bg(rgb) > 200, "Bug #5: 1e-10 mm micro-box was clipped to blank!"
+
+    pt_cam = Camera.focus_box((5.0, 5.0, 5.0), (5.0, 5.0, 5.0), projection="perspective")
+    box10 = Scene.from_mesh(*mr.models.make_box(0.0, 10.0, 0.0, 10.0, 0.0, 10.0))
+    assert box10.render_camera(pt_cam, width=32, height=32).startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Bug #7: high-offset thin closed cylinder exports as type="model" (0.5 mm height = 2 f32 ULPs at 3.3e6)
+    cyl_v, cyl_t = mr.models.make_cylinder(2.0, 3.3e6, 3.3e6 + 0.5, cx=1.1e6, cy=2.2e6, segments=32)
+    data = Scene.from_mesh(cyl_v, cyl_t, name="high_cyl").to_3mf_bytes(verify=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        xml = zf.read("3D/3dmodel.model").decode("utf-8")
+    assert 'type="model"' in xml, "Bug #7: high-offset watertight cylinder downgraded to surface!"
+
+    # Bug #8: tilted small patch on huge face + include_same_part
+    dz = 2.0 * math.sin(math.radians(1.0))
+    sc_zf = Scene.from_parts(
+        [
+            {"id": "big", "vertices": [[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [0.0, 50.0, 0.0]], "triangles": [[0, 1, 2]]},
+            {"id": "small", "vertices": [[-1.0, -1.0, 0.01], [1.0, -1.0, 0.01 + dz], [0.0, 1.0, 0.01]], "triangles": [[0, 1, 2]]},
+        ]
+    )
+    rep = sc_zf.detect_z_fighting(plane_tol=0.15, angle_deg=12.0)
+    assert rep["has_z_fighting"] and rep["conflict_pairs"] == 1
+
+    # include_same_part=True positive & negative
+    assert box10.detect_z_fighting(include_same_part=True)["conflict_pairs"] == 0
+    dup_one = Scene.from_mesh([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0]], [[0, 1, 2], [0, 1, 2]])
+    assert dup_one.detect_z_fighting(include_same_part=False)["conflict_pairs"] == 0
+    assert dup_one.detect_z_fighting(include_same_part=True)["conflict_pairs"] == 1
+
+
+def test_positive_top_level_apis_scene_helpers_and_xml_escaping(tmp_path: Path) -> None:
+    """Cover top-level wrappers (`render_parts`, `render_camera`, `render_cameras`, `render_blueprint`,
+    nested `render({'mesh': ...})`), Scene helpers (`save_blueprint`, `__repr__`, properties,
+    `verify=False`), and lossless XML special-character escaping in part names."""
+    parts = mr.models.make_l_bracket()
+    v0, t0 = mr.models.make_box(0, 10, 0, 10, 0, 10)
+
+    # Top-level render_parts, render_camera, render_cameras, render_blueprint
+    rp = mr.render_parts(parts, views=["iso"], width=64, height=64)
+    assert rp["iso"].startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        mr.render_parts([])
+
+    cam = Camera.orbit(35, 25)
+    assert mr.render_camera(v0, t0, cam, width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    rc = mr.render_cameras(v0, t0, {"a": cam, "b": Camera.preset("front")}, width=64, height=64)
+    assert list(rc.keys()) == ["a", "b"]
+
+    # Nested dict {"mesh": {"vertices": ..., "triangles": ...}} + missing triangles TypeError
+    nested = mr.render({"id": "nested", "mesh": {"vertices": v0, "triangles": t0}}, views=["front"], width=64, height=64)
+    assert nested["front"].startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(TypeError):
+        mr.render(v0)
+
+    # Scene properties, __repr__, save_blueprint, verify=False, XML-escaped part names
+    special_name = 'part & <test> "quoted" \'single\'\tline'
+    sc = Scene.from_mesh(v0, t0, name=special_name)
+    assert sc.vertex_count == 8
+    assert sc.center == pytest.approx((5.0, 5.0, 5.0))
+    assert sc.memory_bytes > 0
+    assert "Scene(" in repr(sc)
+
+    bp_path = tmp_path / "sheet.png"
+    assert sc.save_blueprint(bp_path, panel_width=64, panel_height=64) == bp_path
+    assert bp_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    raw_3mf = sc.to_3mf_bytes(verify=False)
+    reloaded = Scene.from_3mf_bytes(raw_3mf)
+    assert reloaded.part_names == [special_name]
+    out_3mf = tmp_path / "out_noverify.3mf"
+    sc.save_3mf(out_3mf, verify=False)
+    assert out_3mf.exists()
+
+    # render_blueprint across Scene, Path, bytes, bytearray, memoryview
+    for src in (sc, out_3mf, raw_3mf, bytearray(raw_3mf), memoryview(raw_3mf)):
+        bp = mr.render_blueprint(src, panel_width=64, panel_height=64)
+        assert bp.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_negative_camera_validation_and_save_views_no_dir_on_error(tmp_path: Path) -> None:
+    """Cover Camera validation edge cases (focus_box/look_at/orbit, string vec3), invalid render
+    options, custom colors, and Bug #16 (`save_views` does not create dir when rendering fails)."""
+    sc = Scene.from_mesh(*mr.models.make_box(0, 10, 0, 10, 0, 10))
+
+    # String vec3 rejected (Bug #17) + wrong length
+    with pytest.raises(TypeError):
+        Camera.look_at("123", (0, 0, 0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Camera.look_at((1, 2), (0, 0, 0))  # type: ignore[arg-type]
+
+    # FocusBox positive ortho + negative bounds/padding
+    fb_ortho = Camera.focus_box((0, 0, 0), (10, 10, 10), projection="orthographic", padding=0.2)
+    assert sc.render_camera(fb_ortho, width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        Camera.focus_box((10, 0, 0), (0, 10, 10))
+    for bad_pad in (-0.1, 11.0, float("nan")):
+        with pytest.raises(ValueError):
+            Camera.focus_box((0, 0, 0), (10, 10, 10), padding=bad_pad)
+
+    # LookAt target=None, parallel up (auto-fallback), zero up (rejected), bad ortho_half_extent
+    assert sc.render_camera(Camera.look_at((30, -30, 30)), width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        sc.render_camera(Camera.look_at((0, 0, 20), (0, 0, 0), up=(0, 0, 0)), width=64, height=64)
+    # Parallel up falls back gracefully to a perpendicular axis.
+    assert sc.render_camera(Camera.look_at((0, 0, 20), (0, 0, 0), up=(0, 0, 1)), width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        Camera.look_at((0, -20, 0), (0, 0, 0), projection="orthographic", ortho_half_extent=-1.0)
+
+    # Orbit custom up, explicit distance, ortho, bad zoom
+    cam_orb = Camera.orbit(45, 30, distance=40.0, up=(0, 1, 0), projection="orthographic")
+    assert sc.render_camera(cam_orb, width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        Camera.orbit(45, 30, zoom=0.0)
+
+    # Custom background/base_color, padding bounds, invalid ssaa
+    png_tight = sc.render_views(
+        ["front"], width=64, height=64, padding=0.0, background=(10, 20, 30), base_color=(200, 100, 50)
+    )["front"]
+    _, _, rgb_tight = decode_png_rgb(png_tight)
+    r0, g0, b0 = get_pixel(rgb_tight, 64, 32, 32)
+    assert r0 > g0 > b0, "custom base_color (orange) not applied"
+    png_custom = sc.render_views(
+        ["front"], width=64, height=64, padding=0.2, background=(10, 20, 30), base_color=(200, 100, 50)
+    )["front"]
+    _, _, rgb = decode_png_rgb(png_custom)
+    assert get_pixel(rgb, 64, 0, 0) == (10, 20, 30)
+    assert sc.render_views(["front"], width=64, height=64, padding=10.0)["front"].startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        sc.render_views(["front"], width=64, height=64, padding=10.1)
+    for bad_ssaa in ("2", 1.5, 3):
+        with pytest.raises((TypeError, ValueError)):
+            sc.render_views(["front"], width=64, height=64, ssaa=bad_ssaa)  # type: ignore[arg-type]
+
+    # Bug #16: save_views must NOT create output_dir if views/render fails; also bad prefixes rejected
+    nonexistent = tmp_path / "should_not_exist"
+    with pytest.raises(ValueError):
+        sc.save_views(nonexistent, views=["not_a_real_view"])
+    assert not nonexistent.exists(), "Bug #16: save_views created output_dir before validating render!"
+
+    for bad_prefix in ("a\\b", "..", "../x"):
+        with pytest.raises(ValueError):
+            sc.save_views(tmp_path, prefix=bad_prefix, views=["front"])
+
+
+def test_negative_models_validation_all_primitives() -> None:
+    """Verify negative input validation across procedural sample generators in `models.py`."""
+    with pytest.raises(ValueError):
+        mr.models.make_box(10, 0, 0, 10, 0, 10)
+    with pytest.raises(ValueError):
+        mr.models.make_box(0, float("nan"), 0, 10, 0, 10)
+    with pytest.raises(ValueError):
+        mr.models.make_cylinder(-1.0, 0, 10)
+    with pytest.raises(ValueError):
+        mr.models.make_cylinder(5.0, 10, 5)
+    with pytest.raises(ValueError):
+        mr.models.make_cylinder(5.0, 0, 10, segments=2)
+    with pytest.raises(ValueError):
+        mr.models.make_hollow_cylinder(5.0, 10.0, 0, 10)  # inner >= outer (outer_r, inner_r)
+    with pytest.raises(ValueError):
+        mr.models.make_convex_prism([(0, 0), (1, 0)], 0, 10)  # < 3 points
+    with pytest.raises(ValueError):
+        mr.models.make_gear(teeth=2)
+    with pytest.raises(ValueError):
+        mr.models.make_coffee_mug(segments=4)
+    with pytest.raises(ValueError):
+        mr.models.make_shovel(handle_length=0.0)
+
+

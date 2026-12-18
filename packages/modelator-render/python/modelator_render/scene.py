@@ -20,11 +20,18 @@ _NATIVE_ENDIAN_PREFIX = "<" if sys.byteorder == "little" else ">"
 _WRONG_ENDIAN_PREFIX = ">" if sys.byteorder == "little" else "<"
 
 
+def _matches_typecode(code: str, itemsize: int, expected_type: str) -> bool:
+    if code == expected_type:
+        return True
+    # Windows LLP64 exposes 4-byte uint32 as 'L'.
+    return expected_type == "I" and code == "L" and itemsize == 4
+
+
 def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
     """Return True if `obj` is a valid C-contiguous native-endian buffer of `expected_type`
     ('f' for float32, 'I' for uint32). Raises ValueError on mismatched endianness or invalid shape."""
     if isinstance(obj, array):
-        if obj.typecode != expected_type:
+        if not _matches_typecode(obj.typecode, obj.itemsize, expected_type):
             return False
         if len(obj) % 3 != 0:
             raise ValueError(f"1D {label} array length must be a multiple of 3, got {len(obj)}")
@@ -32,16 +39,13 @@ def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
 
     if isinstance(obj, memoryview):
         fmt = obj.format
-        if fmt.startswith(_WRONG_ENDIAN_PREFIX) or fmt.startswith("!"):
-            if fmt.startswith("!") and sys.byteorder == "big":
-                pass
-            else:
-                raise ValueError(
-                    f"Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
-                )
         norm_fmt = fmt.lstrip("@=<>!")
-        if norm_fmt != expected_type:
+        if not _matches_typecode(norm_fmt, obj.itemsize, expected_type):
             return False
+        if fmt.startswith(_WRONG_ENDIAN_PREFIX) or (fmt.startswith("!") and sys.byteorder != "big"):
+            raise ValueError(
+                f"Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
+            )
         if not obj.c_contiguous:
             raise ValueError(f"{label} memoryview must be C-contiguous")
         if obj.ndim == 1:
@@ -62,14 +66,14 @@ def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
     dtype = getattr(obj, "dtype", None)
     flags = getattr(obj, "flags", None)
     if dtype is not None and flags is not None:
+        expected_name = "float32" if expected_type == "f" else "uint32"
+        if getattr(dtype, "name", str(dtype)) != expected_name:
+            return False
         bo = getattr(dtype, "byteorder", "=")
         if bo == _WRONG_ENDIAN_PREFIX:
             raise ValueError(
                 f"Non-native byte order '{dtype}' is not supported for {label}; convert to native endianness"
             )
-        expected_name = "float32" if expected_type == "f" else "uint32"
-        if getattr(dtype, "name", str(dtype)) != expected_name:
-            return False
         if not bool(getattr(flags, "c_contiguous", False)):
             raise ValueError(f"{label} ndarray must be C-contiguous")
         shape = getattr(obj, "shape", ())
@@ -227,8 +231,7 @@ class Scene:
     @classmethod
     def from_3mf_bytes(cls, data: bytes | bytearray | memoryview) -> Scene:
         """Stream-parse a ``.3mf`` ZIP archive directly from in-memory bytes."""
-        payload = data if isinstance(data, bytes) else bytes(data)
-        return cls(NativeScene.from_3mf_bytes(payload))
+        return cls(NativeScene.from_3mf_bytes(data))
 
     def to_3mf_bytes(self, *, verify: bool = True) -> bytes:
         """Export this scene as a valid ``.3mf`` archive (millimeters, Z-up).
@@ -454,9 +457,9 @@ class Scene:
     ) -> dict[str, Path]:
         """Render views and atomically save each as ``<prefix><view>.png`` inside ``output_dir``."""
         safe_prefix = _validate_safe_prefix(prefix)
+        pngs = self.render_views(views=views, **kwargs)
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        pngs = self.render_views(views=views, **kwargs)
         paths: dict[str, Path] = {}
         for view, data in pngs.items():
             safe_view = _validate_safe_prefix(view)

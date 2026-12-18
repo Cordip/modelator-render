@@ -755,50 +755,7 @@ impl Scene {
                     continue;
                 }
 
-                // Symmetric plane-distance check (A vs B's plane AND B vs A's plane) so scene
-                // rotation or triangle ordering can never flip the result.
-                let dist_to_plane = |pt: [f64; 3], orig: [f64; 3], n: [f64; 3]| -> f64 {
-                    ((pt[0] - orig[0]) * n[0]
-                        + (pt[1] - orig[1]) * n[1]
-                        + (pt[2] - orig[2]) * n[2])
-                        .abs()
-                };
-                let db0 = dist_to_plane(tb[0], ta[0], na);
-                let db1 = dist_to_plane(tb[1], ta[0], na);
-                let db2 = dist_to_plane(tb[2], ta[0], na);
-                let d_b_min = db0.min(db1).min(db2);
-                let d_b_max = db0.max(db1).max(db2);
-
-                let da0 = dist_to_plane(ta[0], tb[0], nb);
-                let da1 = dist_to_plane(ta[1], tb[0], nb);
-                let da2 = dist_to_plane(ta[2], tb[0], nb);
-                let d_a_min = da0.min(da1).min(da2);
-                let d_a_max = da0.max(da1).max(da2);
-
-                let b_cent = [
-                    (tb[0][0] + tb[1][0] + tb[2][0]) / 3.0,
-                    (tb[0][1] + tb[1][1] + tb[2][1]) / 3.0,
-                    (tb[0][2] + tb[1][2] + tb[2][2]) / 3.0,
-                ];
-                let a_cent = [
-                    (ta[0][0] + ta[1][0] + ta[2][0]) / 3.0,
-                    (ta[0][1] + ta[1][1] + ta[2][1]) / 3.0,
-                    (ta[0][2] + ta[1][2] + ta[2][2]) / 3.0,
-                ];
-                let dc_b = dist_to_plane(b_cent, ta[0], na);
-                let dc_a = dist_to_plane(a_cent, tb[0], nb);
-
-                if d_b_min > tol
-                    || d_a_min > tol
-                    || dc_b > tol
-                    || dc_a > tol
-                    || d_b_max > tol * 4.0
-                    || d_a_max > tol * 4.0
-                {
-                    continue;
-                }
-
-                // Build symmetric average plane normal for rotation-invariant 2D SAT projection.
+                // Build symmetric average plane normal for rotation-invariant 2D overlap + separation test (Bug #8).
                 let sign = if signed_dot >= 0.0 { 1.0 } else { -1.0 };
                 let avg = [
                     na[0] + sign * nb[0],
@@ -812,7 +769,7 @@ impl Scene {
                     na
                 };
 
-                if !triangles_overlap_2d_in_plane(ta, tb, n_proj) {
+                if !triangles_overlap_and_close_in_plane(ta, tb, n_proj, tol) {
                     continue;
                 }
 
@@ -850,10 +807,18 @@ pub struct ZFightReport {
     pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
-/// Strict positive-area 2D triangle overlap test (Separating Axis Theorem) projected onto an
-/// orthonormal basis perpendicular to the symmetric average normal, with scale-adaptive tolerance
-/// so both micro-meshes and rotated scenes behave identically without false positives on shared edges.
-fn triangles_overlap_2d_in_plane(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [f64; 3]) -> bool {
+/// Strict positive-area 2D triangle overlap AND local overlap-region plane separation test
+/// projected onto an orthonormal basis perpendicular to the symmetric average normal `normal`.
+///
+/// Evaluating separation over the actual 2D overlap polygon (rather than far non-overlapping
+/// vertices of a much larger face) catches small tilted patches sitting on large faces (Bug #8)
+/// while remaining strictly rotation-invariant and false-positive-free on shared edges.
+fn triangles_overlap_and_close_in_plane(
+    ta: [[f64; 3]; 3],
+    tb: [[f64; 3]; 3],
+    normal: [f64; 3],
+    tol: f64,
+) -> bool {
     // Construct an orthonormal basis (u, v) perpendicular to `normal`.
     let helper = if normal[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
@@ -876,19 +841,54 @@ fn triangles_overlap_2d_in_plane(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [
 
     // Translate relative to `ta[0]` before projecting to preserve precision at large offsets.
     let origin = ta[0];
-    let proj_pt = |p: [f64; 3]| -> [f64; 2] {
+    let proj_pt = |p: [f64; 3]| -> ([f64; 2], f64) {
         let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
-        [
-            d[0] * u[0] + d[1] * u[1] + d[2] * u[2],
-            d[0] * v[0] + d[1] * v[1] + d[2] * v[2],
-        ]
+        (
+            [
+                d[0] * u[0] + d[1] * u[1] + d[2] * u[2],
+                d[0] * v[0] + d[1] * v[1] + d[2] * v[2],
+            ],
+            d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2],
+        )
     };
 
-    let pa = [proj_pt(ta[0]), proj_pt(ta[1]), proj_pt(ta[2])];
-    let pb = [proj_pt(tb[0]), proj_pt(tb[1]), proj_pt(tb[2])];
+    let (a0, za0) = proj_pt(ta[0]);
+    let (a1, za1) = proj_pt(ta[1]);
+    let (a2, za2) = proj_pt(ta[2]);
+    let (b0, zb0) = proj_pt(tb[0]);
+    let (b1, zb1) = proj_pt(tb[1]);
+    let (b2, zb2) = proj_pt(tb[2]);
 
-    // Scale-adaptive tolerance so micro-triangles (e.g. 5e-7 mm) are detected while shared-edge
-    // neighbors on macro meshes never false-positive due to floating-point noise.
+    // Fast normal-axis slab reject before 2D clipping.
+    let za_min = za0.min(za1).min(za2);
+    let za_max = za0.max(za1).max(za2);
+    let zb_min = zb0.min(zb1).min(zb2);
+    let zb_max = zb0.max(zb1).max(zb2);
+    if za_min > zb_max + tol || zb_min > za_max + tol {
+        return false;
+    }
+
+    let mut pa = [a0, a1, a2];
+    let mut za = [za0, za1, za2];
+    let mut pb = [b0, b1, b2];
+    let mut zb = [zb0, zb1, zb2];
+
+    let signed_area2 = |t: &[[f64; 2]; 3]| -> f64 {
+        (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])
+    };
+    let mut area_a = signed_area2(&pa);
+    if area_a < 0.0 {
+        pa.swap(1, 2);
+        za.swap(1, 2);
+        area_a = -area_a;
+    }
+    let mut area_b = signed_area2(&pb);
+    if area_b < 0.0 {
+        pb.swap(1, 2);
+        zb.swap(1, 2);
+        area_b = -area_b;
+    }
+
     let mut max_edge_len = 0.0f64;
     for tri in [&pa, &pb] {
         for i in 0..3 {
@@ -900,40 +900,94 @@ fn triangles_overlap_2d_in_plane(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [
     if max_edge_len == 0.0 || !max_edge_len.is_finite() {
         return false;
     }
-    let eps = max_edge_len * 1e-6;
+    let min_area_eps = (max_edge_len * 1e-6).powi(2);
+    if area_a <= min_area_eps || area_b <= min_area_eps {
+        return false;
+    }
 
-    for tri in [&pa, &pb] {
-        for i in 0..3 {
-            let p0 = tri[i];
-            let p1 = tri[(i + 1) % 3];
-            let ex = p1[0] - p0[0];
-            let ey = p1[1] - p0[1];
-            let nx = -ey;
-            let ny = ex;
-            let len = (nx * nx + ny * ny).sqrt();
-            if len <= max_edge_len * 1e-12 {
-                continue;
-            }
-            let nx = nx / len;
-            let ny = ny / len;
+    // Sutherland-Hodgman clip `pa` against `pb`'s 3 CCW edges (convex intersection <= 6 verts).
+    let mut poly = [[0.0f64; 2]; 8];
+    let mut tmp = [[0.0f64; 2]; 8];
+    poly[0] = pa[0];
+    poly[1] = pa[1];
+    poly[2] = pa[2];
+    let mut n = 3usize;
 
-            let (mut min_a, mut max_a) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in &pa {
-                let proj = p[0] * nx + p[1] * ny;
-                min_a = min_a.min(proj);
-                max_a = max_a.max(proj);
+    for e in 0..3 {
+        let e0 = pb[e];
+        let e1 = pb[(e + 1) % 3];
+        let ex = e1[0] - e0[0];
+        let ey = e1[1] - e0[1];
+        let mut out = 0usize;
+        for i in 0..n {
+            let cur = poly[i];
+            let nxt = poly[(i + 1) % n];
+            let d_cur = ex * (cur[1] - e0[1]) - ey * (cur[0] - e0[0]);
+            let d_nxt = ex * (nxt[1] - e0[1]) - ey * (nxt[0] - e0[0]);
+            let in_cur = d_cur >= 0.0;
+            let in_nxt = d_nxt >= 0.0;
+            if in_cur && out < 8 {
+                tmp[out] = cur;
+                out += 1;
             }
-            let (mut min_b, mut max_b) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in &pb {
-                let proj = p[0] * nx + p[1] * ny;
-                min_b = min_b.min(proj);
-                max_b = max_b.max(proj);
-            }
-            // Strictly separated or only touching along a shared edge -> no interior overlap!
-            if max_a <= min_b + eps || max_b <= min_a + eps {
-                return false;
+            if in_cur != in_nxt && out < 8 {
+                let denom = d_cur - d_nxt;
+                if denom.abs() > 0.0 && denom.is_finite() {
+                    let t = (d_cur / denom).clamp(0.0, 1.0);
+                    tmp[out] = [cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1])];
+                    out += 1;
+                }
             }
         }
+        n = out;
+        if n < 3 {
+            return false;
+        }
+        poly[..n].copy_from_slice(&tmp[..n]);
     }
-    true
+
+    // Require strictly positive overlap area (shared edges / corners have area ~ 0).
+    let mut overlap_area2 = 0.0f64;
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let p0 = poly[0];
+    for i in 1..(n - 1) {
+        let p1 = poly[i];
+        let p2 = poly[i + 1];
+        let tri_a2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        overlap_area2 += tri_a2;
+        cx += (p0[0] + p1[0] + p2[0]) * tri_a2;
+        cy += (p0[1] + p1[1] + p2[1]) * tri_a2;
+    }
+    let min_tri_area = area_a.min(area_b);
+    if overlap_area2 <= min_area_eps.max(min_tri_area * 1e-6) {
+        return false;
+    }
+    let centroid = [cx / (3.0 * overlap_area2), cy / (3.0 * overlap_area2)];
+
+    let eval_z = |tri: &[[f64; 2]; 3], zs: &[f64; 3], inv_a2: f64, q: [f64; 2]| -> f64 {
+        let w0 = ((tri[1][0] - q[0]) * (tri[2][1] - q[1])
+            - (tri[1][1] - q[1]) * (tri[2][0] - q[0]))
+            * inv_a2;
+        let w1 = ((tri[2][0] - q[0]) * (tri[0][1] - q[1])
+            - (tri[2][1] - q[1]) * (tri[0][0] - q[0]))
+            * inv_a2;
+        let w2 = 1.0 - w0 - w1;
+        w0 * zs[0] + w1 * zs[1] + w2 * zs[2]
+    };
+    let inv_aa = 1.0 / area_a;
+    let inv_ab = 1.0 / area_b;
+
+    let sep_c = (eval_z(&pa, &za, inv_aa, centroid) - eval_z(&pb, &zb, inv_ab, centroid)).abs();
+    if sep_c > tol {
+        return false;
+    }
+    let mut sep_min = sep_c;
+    let mut sep_max = sep_c;
+    for &q in &poly[..n] {
+        let s = (eval_z(&pa, &za, inv_aa, q) - eval_z(&pb, &zb, inv_ab, q)).abs();
+        sep_min = sep_min.min(s);
+        sep_max = sep_max.max(s);
+    }
+    sep_min <= tol && sep_max <= tol * 4.0
 }

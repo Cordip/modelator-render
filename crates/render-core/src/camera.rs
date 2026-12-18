@@ -170,7 +170,7 @@ fn adaptive_near(explicit_near: f32, dist: f64, scale_hint: f64) -> Result<f32, 
     let chosen = if n > 0.0 {
         n as f64
     } else {
-        (dist * 1e-4).max(scale_hint * 1e-6).max(1e-9)
+        (dist * 1e-4).max(scale_hint * 1e-6).max(1e-30)
     };
     // `1.0 / near` must remain finite in f32 during perspective rasterization.
     let near_f32 = chosen as f32;
@@ -407,6 +407,9 @@ impl CameraSpec {
             } => {
                 if !box_min.is_finite() || !box_max.is_finite() {
                     return Err("FocusBox bounds must contain finite coordinates".to_string());
+                }
+                if box_min.x > box_max.x || box_min.y > box_max.y || box_min.z > box_max.z {
+                    return Err("FocusBox bounds must satisfy box_min <= box_max".to_string());
                 }
                 if !azimuth_deg.is_finite() || !elevation_deg.is_finite() {
                     return Err("azimuth_deg and elevation_deg must be finite".to_string());

@@ -72,16 +72,6 @@ fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
-#[inline(always)]
-fn fmin3(a: f32, b: f32, c: f32) -> f32 {
-    fmin(fmin(a, b), c)
-}
-
-#[inline(always)]
-fn fmax3(a: f32, b: f32, c: f32) -> f32 {
-    fmax(fmax(a, b), c)
-}
-
 /// Scalar deterministic depth + triangle-rank tie-breaker (matches SIMD `F32x4::depth_wins_u32`).
 #[inline(always)]
 fn depth_wins_scalar(new_z: f32, old_z: f32, new_vis: u32, old_vis: u32) -> bool {
@@ -167,6 +157,20 @@ pub fn guard_band_clip_2d(
     rw: i32,
     rh: i32,
 ) -> (usize, [([f32; 3], [f32; 3], [f32; 3]); 5]) {
+    let mut out_tris = [([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]); 5];
+    if !v0[0].is_finite()
+        || !v0[1].is_finite()
+        || !v0[2].is_finite()
+        || !v1[0].is_finite()
+        || !v1[1].is_finite()
+        || !v1[2].is_finite()
+        || !v2[0].is_finite()
+        || !v2[1].is_finite()
+        || !v2[2].is_finite()
+    {
+        return (0, out_tris);
+    }
+
     let x_lo = -GUARD_BAND_PX;
     let x_hi = rw as f64 + GUARD_BAND_PX;
     let y_lo = -GUARD_BAND_PX;
@@ -178,6 +182,19 @@ pub fn guard_band_clip_2d(
     poly_a[1] = [v1[0] as f64, v1[1] as f64, v1[2] as f64];
     poly_a[2] = [v2[0] as f64, v2[1] as f64, v2[2] as f64];
     let mut count = 3usize;
+
+    let push_dedup = |dst: &mut [[f64; 3]; 8], out: &mut usize, pt: [f64; 3]| {
+        if *out > 0 {
+            let prev = dst[*out - 1];
+            if prev[0] == pt[0] && prev[1] == pt[1] && prev[2] == pt[2] {
+                return;
+            }
+        }
+        if *out < 8 {
+            dst[*out] = pt;
+            *out += 1;
+        }
+    };
 
     let clip_axis = |src: &[[f64; 3]; 8],
                      src_len: usize,
@@ -203,13 +220,22 @@ pub fn guard_band_clip_2d(
             } else {
                 b[axis] <= bound
             };
-            if a_in && out < 8 {
-                dst[out] = a;
-                out += 1;
+            if a_in {
+                push_dedup(dst, &mut out, a);
             }
-            if a_in != b_in && out < 8 {
-                dst[out] = canonical_clip_edge(a, b, axis, bound);
-                out += 1;
+            if a_in != b_in {
+                let inter = canonical_clip_edge(a, b, axis, bound);
+                push_dedup(dst, &mut out, inter);
+            }
+        }
+        // Drop closing wrap-around duplicate when boundary-coincident vertices repeat `dst[0]`.
+        while out > 1 {
+            let last = dst[out - 1];
+            let first = dst[0];
+            if last[0] == first[0] && last[1] == first[1] && last[2] == first[2] {
+                out -= 1;
+            } else {
+                break;
             }
         }
         out
@@ -220,7 +246,6 @@ pub fn guard_band_clip_2d(
     count = clip_axis(&poly_a, count, &mut poly_b, 1, y_lo, true);
     count = clip_axis(&poly_b, count, &mut poly_a, 1, y_hi, false);
 
-    let mut out_tris = [([0.0f32; 3], [0.0f32; 3], [0.0f32; 3]); 5];
     if count < 3 {
         return (0, out_tris);
     }
@@ -432,12 +457,18 @@ impl TriSetup {
         let bw = max_x - min_x;
         let bh = max_y - min_y;
 
-        // Conservative ULP-aware lower bound accounting for repeated f32 additions across bbox (R2).
-        let z_lo = fmin3(z0, z1, z2);
-        let z_hi = fmax3(z0, z1, z2);
-        let z_mag = fmax(z_lo.abs(), z_hi.abs());
-        let step_drift = (dz_dx.abs() * ((bw + 2) as f32) + dz_dy.abs() * ((bh + 2) as f32)) * 1e-4;
-        let z_min = z_lo - (z_hi - z_lo) * 1e-4 - z_mag * 2e-5 - step_drift - 1e-6;
+        // Conservative ULP-aware lower bound computed in f64 to avoid f32 overflow on extreme Z (R2).
+        let z_lo = (z0 as f64).min(z1 as f64).min(z2 as f64);
+        let z_hi = (z0 as f64).max(z1 as f64).max(z2 as f64);
+        let z_mag = z_lo.abs().max(z_hi.abs());
+        let step_drift =
+            (dz_dx_d.abs() * ((bw + 2) as f64) + dz_dy_d.abs() * ((bh + 2) as f64)) * 1e-4;
+        let z_min_d = z_lo - (z_hi - z_lo) * 1e-4 - z_mag * 2e-5 - step_drift - 1e-6;
+        let z_min = if z_min_d.is_finite() {
+            z_min_d.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            f32::NEG_INFINITY
+        };
 
         let mut flags = 0u8;
         if bw <= 32 {
@@ -829,7 +860,7 @@ impl TileStateRgss4 {
                     + fmin(0.0, tri.dz_dy * bh_f)
                     + z_rgss_min_off
                     - block_err;
-                if fmax(tri.z_min, block_z_min) > st_zmax {
+                if block_z_min.is_finite() && fmax(tri.z_min, block_z_min) > st_zmax {
                     continue;
                 }
 
@@ -1154,12 +1185,12 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let mut z = zr;
                 for px in x0..=x1 {
                     let lx = (px - tile_x0) as usize;
-                    if (e0 | e1 | e2) >= 0 {
+                    let st = (ly >> 2) * blocks_x + (lx >> 2);
+                    if tri.z_min <= self.subtile_zmax[st] && (e0 | e1 | e2) >= 0 {
                         let idx = ly * TILE_DIM + lx;
                         if depth_wins_scalar(z, self.z[idx], vis_id, self.vis[idx]) {
                             self.z[idx] = z;
                             self.vis[idx] = vis_id;
-                            let st = (ly >> 2) * blocks_x + (lx >> 2);
                             let lp = (ly & 3) * 4 + (lx & 3);
                             self.subtile_cov[st] |= 1u16 << lp;
                             if self.subtile_cov[st] == u16::MAX {
@@ -1231,7 +1262,7 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let block_err = z_b0.abs() * 2e-5 + block_span + 1e-6;
                 let block_z_min =
                     z_b0 + fmin(0.0, tri.dz_dx * bw_f) + fmin(0.0, tri.dz_dy * bh_f) - block_err;
-                if fmax(tri.z_min, block_z_min) > st_zmax {
+                if block_z_min.is_finite() && fmax(tri.z_min, block_z_min) > st_zmax {
                     continue;
                 }
 
