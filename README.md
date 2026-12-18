@@ -20,32 +20,32 @@
   </thead>
   <tbody>
     <tr>
-      <td align="left"><strong>Мануальный кинообъектив</strong> (<a href="assets/high_poly/cinema_prime_lens/"><code>cinema_prime_lens</code></a>)<br>Кинооптика · <code>98 × 85 × 81 мм</code><br>6 деталей · 318 624 tris</td>
+      <td align="left"><strong>Мануальный кинообъектив</strong> (<a href="assets/high_poly/cinema_prime_lens/"><code>cinema_prime_lens</code></a>)<br>Кинооптика<br><code>98 × 85 × 81 мм</code><br>6 деталей · 318 624 tris</td>
       <td align="center"><img src="assets/high_poly/cinema_prime_lens/preview_blender.png" width="260" height="260" alt="Cinema Prime Lens — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/cinema_prime_lens/preview_modelator.png" width="260" height="260" alt="Cinema Prime Lens — modelator_render"></td>
     </tr>
     <tr>
-      <td align="left"><strong>Промышленная фланцевая задвижка</strong> (<a href="assets/high_poly/flanged_gate_valve/"><code>flanged_gate_valve</code></a>)<br>Энергетика · <code>220 × 150 × 260 мм</code><br>6 деталей · 321 022 tris</td>
+      <td align="left"><strong>Промышленная фланцевая задвижка</strong> (<a href="assets/high_poly/flanged_gate_valve/"><code>flanged_gate_valve</code></a>)<br>Энергетика<br><code>220 × 150 × 260 мм</code><br>6 деталей · 321 022 tris</td>
       <td align="center"><img src="assets/high_poly/flanged_gate_valve/preview_blender.png" width="260" height="260" alt="Flanged Gate Valve — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/flanged_gate_valve/preview_modelator.png" width="260" height="260" alt="Flanged Gate Valve — modelator_render"></td>
     </tr>
     <tr>
-      <td align="left"><strong>6-колёсный планетоход</strong> (<a href="assets/high_poly/planetary_rover/"><code>planetary_rover</code></a>)<br>Космос / робототехника · <code>356 × 246 × 229 мм</code><br>6 деталей · 294 898 tris</td>
+      <td align="left"><strong>6-колёсный планетоход</strong> (<a href="assets/high_poly/planetary_rover/"><code>planetary_rover</code></a>)<br>Космос / робототехника<br><code>356 × 246 × 229 мм</code><br>6 деталей · 294 898 tris</td>
       <td align="center"><img src="assets/high_poly/planetary_rover/preview_blender.png" width="260" height="260" alt="Planetary Rover — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/planetary_rover/preview_modelator.png" width="260" height="260" alt="Planetary Rover — modelator_render"></td>
     </tr>
     <tr>
-      <td align="left"><strong>Чугунная струбцина</strong> (<a href="assets/high_poly/c_clamp/"><code>c_clamp</code></a>)<br>Инструмент · <code>102 × 23 × 150 мм</code><br>5 деталей · 247 364 tris</td>
+      <td align="left"><strong>Чугунная струбцина</strong> (<a href="assets/high_poly/c_clamp/"><code>c_clamp</code></a>)<br>Инструмент<br><code>102 × 23 × 150 мм</code><br>5 деталей · 247 364 tris</td>
       <td align="center"><img src="assets/high_poly/c_clamp/preview_blender.png" width="260" height="260" alt="C-Clamp — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/c_clamp/preview_modelator.png" width="260" height="260" alt="C-Clamp — modelator_render"></td>
     </tr>
     <tr>
-      <td align="left"><strong>Космодесантник-штурмовик</strong> (<a href="assets/high_poly/space_trooper/"><code>space_trooper</code></a>)<br>Настольная миниатюра · <code>73 × 72 × 110 мм</code><br>6 деталей · 324 018 tris</td>
+      <td align="left"><strong>Космодесантник-штурмовик</strong> (<a href="assets/high_poly/space_trooper/"><code>space_trooper</code></a>)<br>Настольная миниатюра<br><code>73 × 72 × 110 мм</code><br>6 деталей · 324 018 tris</td>
       <td align="center"><img src="assets/high_poly/space_trooper/preview_blender.png" width="260" height="260" alt="Space Trooper — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/space_trooper/preview_modelator.png" width="260" height="260" alt="Space Trooper — modelator_render"></td>
     </tr>
     <tr>
-      <td align="left"><strong>Осадный дредноут-шагоход</strong> (<a href="assets/high_poly/siege_dreadnought/"><code>siege_dreadnought</code></a>)<br>Настольная миниатюра · <code>138 × 118 × 145 мм</code><br>7 деталей · 321k / <strong>19.73M tris</strong></td>
+      <td align="left"><strong>Осадный дредноут-шагоход</strong> (<a href="assets/high_poly/siege_dreadnought/"><code>siege_dreadnought</code></a>)<br>Настольная миниатюра<br><code>138 × 118 × 145 мм</code><br>7 деталей · 321k / <strong>19.73M tris</strong></td>
       <td align="center"><img src="assets/high_poly/siege_dreadnought/preview_blender.png" width="260" height="260" alt="Siege Dreadnought — Blender 5.3 Cycles"></td>
       <td align="center"><img src="assets/high_poly/siege_dreadnought/preview_modelator.png" width="260" height="260" alt="Siege Dreadnought — modelator_render"></td>
     </tr>
