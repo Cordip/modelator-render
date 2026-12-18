@@ -20,7 +20,7 @@
 
 | Blender 5.3 (Cycles CPU) | `modelator_render` (Rust CPU, SSAA 4×4 + Cavity) |
 | :---: | :---: |
-| <img src="preview_blender.png" width="360" alt="siege_dreadnought — Blender 5.3 Cycles"><br><sub>Blender 5.3 Cycles (3-точечный студийный свет)</sub> | <img src="preview_modelator.png" width="360" alt="siege_dreadnought — modelator_render"><br><sub>`modelator_render` (Rust CPU, SSAA 4×4 + CAD Cavity)</sub> |
+| <img src="preview_blender.png" width="360" alt="siege_dreadnought — Blender 5.3 Cycles"> | <img src="preview_modelator.png" width="360" alt="siege_dreadnought — modelator_render"> |
 
 ## Режим Ultra — 19 725 290 треугольников в `modelator_render` (CPU, 355 МБ RAM)
 

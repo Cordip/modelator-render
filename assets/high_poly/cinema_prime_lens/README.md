@@ -16,7 +16,7 @@
 
 | Blender 5.3 (Cycles CPU) | `modelator_render` (Rust CPU, SSAA 4×4) |
 | :---: | :---: |
-| <img src="preview_blender.png" width="360" alt="cinema_prime_lens — Blender 5.3 Cycles"><br><sub>Blender 5.3 Cycles (3-точечный студийный свет)</sub> | <img src="preview_modelator.png" width="360" alt="cinema_prime_lens — modelator_render"><br><sub>`modelator_render` (Rust CPU, SSAA 4×4)</sub> |
+| <img src="preview_blender.png" width="360" alt="cinema_prime_lens — Blender 5.3 Cycles"> | <img src="preview_modelator.png" width="360" alt="cinema_prime_lens — modelator_render"> |
 
 ## Чертёж 2×2 с координатной сеткой (`render_blueprint`)
 
