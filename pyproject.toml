@@ -1,7 +1,7 @@
 [project]
-name = "modelator"
+name = "modelator-render-workspace"
 version = "0.3.0"
-description = "NSU technological entrepreneurship project: AI-driven 3D modeling & CPU rendering monorepo"
+description = "modelator-render: pure-CPU 3MF & triangle mesh renderer monorepo (Cargo + uv workspace)"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.11"

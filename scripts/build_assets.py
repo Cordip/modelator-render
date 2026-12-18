@@ -283,7 +283,7 @@ def refresh_previews(built_paths: list[Path]) -> None:
 
 def main() -> None:
     all_names = set(LOW_POLY_BUILDERS) | {name for name, _, _ in HIGH_POLY_JOBS}
-    parser = argparse.ArgumentParser(description="Build local .3mf assets for modelator.")
+    parser = argparse.ArgumentParser(description="Build local .3mf assets for modelator-render.")
     parser.add_argument(
         "--low-poly", action="store_true", help="Build procedural low-poly .3mf assets (pure Python)."
     )

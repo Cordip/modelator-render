@@ -8,8 +8,8 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "modelator",
     "modelator-render",
+    "modelator-render-workspace",
 ]
 
 [[package]]
@@ -214,7 +214,11 @@ wheels = [
 ]
 
 [[package]]
-name = "modelator"
+name = "modelator-render"
+source = { editable = "packages/modelator-render" }
+
+[[package]]
+name = "modelator-render-workspace"
 version = "0.3.0"
 source = { virtual = "." }
 dependencies = [
@@ -237,10 +241,6 @@ dev = [
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.8" },
 ]
-
-[[package]]
-name = "modelator-render"
-source = { editable = "packages/modelator-render" }
 
 [[package]]
 name = "mypy"

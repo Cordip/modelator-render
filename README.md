@@ -222,7 +222,7 @@ modelator-render/
 ├── crates/render-core/               # Чистое Rust-ядро (0 C/C++ deps, собственный Bézier-шрифт, BVH4, 3MF)
 ├── packages/modelator-render/        # Python-пакет PyO3 abi3-py311 + CLI + тесты pytest
 ├── examples/                         # Примеры API (01..04), low_poly/ (Python) и high_poly/ (Blender)
-├── assets/                           # Витрина превью (Blender vs modelator, blueprint 2×2; без .3mf в Git)
+├── assets/                           # Витрина превью (Blender vs modelator-render, blueprint 2×2; без .3mf в Git)
 ├── scripts/                          # build_assets.py (сборка .3mf локально) и benchmark_renderers.py
 ├── docs/                             # api_integration.md, архитектура, project_spec.md, backlog/, prompts/
 ├── AGENTS.md / CONTRIBUTING.md       # Руководства для ИИ-агентов и разработчиков
