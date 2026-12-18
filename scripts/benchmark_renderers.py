@@ -202,7 +202,7 @@ def _check_external_engines() -> dict[str, str]:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import build_assets  # type: ignore
 
-        bpath = build_assets.find_blender()
+        bpath = build_assets.find_blender(None)
         engines["blender"] = str(bpath) if bpath else "not found"
     except Exception:
         engines["blender"] = "not found"
