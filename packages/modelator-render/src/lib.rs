@@ -411,10 +411,19 @@ impl BytesHolder {
         if let Ok(pb) = obj.downcast::<PyBytes>() {
             return Ok(Self::PyImmutable(pb.clone().unbind()));
         }
-        let slice: &[u8] = obj.extract().map_err(|_| {
-            PyTypeError::new_err("Expected bytes, bytearray, or bytes-like object")
-        })?;
-        Ok(Self::Owned(slice.to_vec()))
+        let py = obj.py();
+        if let Ok(buf) = PyBuffer::<u8>::get_bound(obj) {
+            return Ok(Self::Owned(buf.to_vec(py)?));
+        }
+        if let Ok(mv) = PyMemoryView::from_bound(obj) {
+            let raw = mv.call_method0("tobytes")?;
+            if let Ok(pb) = raw.downcast::<PyBytes>() {
+                return Ok(Self::PyImmutable(pb.clone().unbind()));
+            }
+        }
+        Err(PyTypeError::new_err(
+            "Expected bytes, bytearray, memoryview, or bytes-like object",
+        ))
     }
 }
 

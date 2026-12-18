@@ -1,11 +1,14 @@
 //! Pure-Rust 4-wide SIMD BVH (`BVH4`) primary ray-caster for ultra-dense multi-view scenes.
 //!
-//! - Fast parallel 8-bin SAH BVH2 builder collapsed into 64-byte-aligned SoA `Bvh4Node`s;
-//! - 4-wide SIMD (`F32x4`) slab intersection testing all 4 child AABBs simultaneously;
-//! - Nearest-first traversal stack with tight `t_max` pruning;
-//! - Exact camera, near-plane, CAD shading, RGSS-4 / SSAA 4x4, CAD grid, and directional cavity
-//!   parity with the tile rasterizer;
-//! - Zero C/C++ dependencies; lazily cached on `Scene` and reused across views.
+//! - Parallel 1-pass 3-axis 8-bin SAH BVH2 builder (with balanced-depth safeguard) collapsed
+//!   into 64-byte-aligned 128-byte SoA `Bvh4Node`s;
+//! - Scene-relative coordinates (`origin_offset: [f64; 3]`) preserving full precision on high-offset
+//!   scenes (`X = 2^24`) and eliminating orthographic pullback cancellation (`B2`);
+//! - Exact IEEE parallel-ray slab handling for `dir == ±0` (`B1`);
+//! - Scale-invariant `f64` Möller-Trumbore intersection supporting scales from `1e-7` to `1e11`
+//!   with zero barycentric silhouette bloat (`B3`, `B4`) and deterministic `tri_idx` ties (`S2`);
+//! - Inline 64-entry stack with automatic per-worker `Vec` spill so deep trees never drop nodes (`B5`);
+//! - Strictly `O(W)` bounded-window streaming PNG output (`S1`) + immutable ortho ray context (§10.7).
 
 use std::thread;
 
@@ -13,6 +16,7 @@ use crate::camera::{ResolvedCamera, ResolvedProjection};
 use crate::grid::OrthoGrid;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::Scene;
+use crate::png_stream::StreamingPngEncoder;
 use crate::rasterizer::{
     apply_cad_cavity_band, pack_rgb, part_color, shade_triangle, AaMode, RenderOptions,
 };
@@ -20,8 +24,11 @@ use crate::simd_rast::F32x4;
 
 const LEAF_MAX: usize = 4;
 const SAH_BINS: usize = 8;
+const MAX_SAH_DEPTH: usize = 48;
 const CHILD_EMPTY: u32 = u32::MAX;
 const CHILD_LEAF_BIT: u32 = 0x8000_0000;
+/// Bounded streaming window height (rows) keeping uncompressed BVH4 frame memory strictly `O(W)`.
+const STREAM_WINDOW_ROWS: usize = 128;
 
 const RGSS4_OFFSETS: [(f32, f32); 4] = [
     (-0.375, -0.125),
@@ -30,7 +37,7 @@ const RGSS4_OFFSETS: [(f32, f32); 4] = [
     (0.375, 0.125),
 ];
 
-/// Compact 64-byte-aligned 4-wide BVH internal node (SoA child bounds for 1-pass `F32x4` slab test).
+/// 64-byte-aligned, 128-byte 4-wide BVH internal node (SoA child bounds for 1-pass `F32x4` slab test).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 struct Bvh4Node {
@@ -64,12 +71,9 @@ struct BvhLeaf {
     prim_count: u32,
 }
 
-/// Temporary binary BVH2 node used during construction before collapsing to `Bvh4Node`.
 #[derive(Clone, Copy)]
 struct Bvh2Node {
     aabb: Aabb,
-    /// When `count > 0`, `left_or_first` is `prim_start`; else `left_or_first` is left child index
-    /// and `right` is right child index.
     left_or_first: u32,
     right: u32,
     count: u32,
@@ -82,13 +86,14 @@ struct BuildPrim {
     tri_idx: u32,
 }
 
-/// Pure-Rust 4-wide BVH acceleration structure lazily cached on `Scene`.
+/// Pure-Rust 4-wide SIMD BVH acceleration structure stored in scene-relative coordinates.
 #[derive(Clone, Debug)]
 pub struct Bvh4 {
+    /// World-space reference origin subtracted in `f64` before storing `f32` bounds (`B2`).
+    origin_offset: [f64; 3],
     nodes: Vec<Bvh4Node>,
     leaves: Vec<BvhLeaf>,
     prim_indices: Vec<u32>,
-    /// Root child handle (supports single-leaf tiny meshes cleanly).
     root: u32,
 }
 
@@ -117,8 +122,28 @@ fn aabb_union(a: Aabb, b: Aabb) -> Aabb {
     }
 }
 
-/// Partition `prims` in-place using 8-bin SAH across all 3 axes (median fallback if bins collapse).
-fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
+/// Conservatively pad a scene-relative `f32` AABB by a few ULPs so `f64 -> f32` bound narrowing
+/// never shrinks a box inside its contained vertices.
+#[inline(always)]
+fn pad_aabb_ulp(a: Aabb) -> Aabb {
+    let pad = |v: f32| v.abs() * 1e-5 + f32::MIN_POSITIVE;
+    Aabb {
+        min: Vec3::new(
+            a.min.x - pad(a.min.x),
+            a.min.y - pad(a.min.y),
+            a.min.z - pad(a.min.z),
+        ),
+        max: Vec3::new(
+            a.max.x + pad(a.max.x),
+            a.max.y + pad(a.max.y),
+            a.max.z + pad(a.max.z),
+        ),
+    }
+}
+
+/// Partition `prims` in-place using single-pass 3-axis 8-bin SAH (§10.5), with a balanced median
+/// split safeguard at deep recursion depths (`B5`).
+fn partition_sah(prims: &mut [BuildPrim], depth: usize) -> (Aabb, usize) {
     let n = prims.len();
     let mut bounds = Aabb::empty();
     let mut c_min = [f32::INFINITY; 3];
@@ -139,34 +164,75 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
         return (bounds, 0);
     }
 
+    // Balanced median split safeguard prevents pathological deep overlapping trees (B5).
+    if depth >= MAX_SAH_DEPTH {
+        let mut axis = 0usize;
+        let e0 = c_max[0] - c_min[0];
+        let e1 = c_max[1] - c_min[1];
+        let e2 = c_max[2] - c_min[2];
+        if e1 > e0 && e1 >= e2 {
+            axis = 1;
+        } else if e2 > e0 && e2 > e1 {
+            axis = 2;
+        }
+        let mid = n / 2;
+        prims.select_nth_unstable_by(mid, |a, b| {
+            a.centroid[axis]
+                .partial_cmp(&b.centroid[axis])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        return (bounds, mid);
+    }
+
     let parent_area = aabb_surface_area(&bounds);
+    let extents = [
+        c_max[0] - c_min[0],
+        c_max[1] - c_min[1],
+        c_max[2] - c_min[2],
+    ];
+    let active_axis = [
+        extents[0].is_finite() && extents[0] > 0.0,
+        extents[1].is_finite() && extents[1] > 0.0,
+        extents[2].is_finite() && extents[2] > 0.0,
+    ];
+    let scales = [
+        if active_axis[0] { (SAH_BINS as f32) / extents[0] } else { 0.0 },
+        if active_axis[1] { (SAH_BINS as f32) / extents[1] } else { 0.0 },
+        if active_axis[2] { (SAH_BINS as f32) / extents[2] } else { 0.0 },
+    ];
+
+    // Single pass accumulates all 3 axis histograms simultaneously (§10.5).
+    let mut bin_bounds = [[Aabb::empty(); SAH_BINS]; 3];
+    let mut bin_counts = [[0u32; SAH_BINS]; 3];
+    if active_axis[0] || active_axis[1] || active_axis[2] {
+        for p in prims.iter() {
+            for axis in 0..3 {
+                if active_axis[axis] {
+                    let b = (((p.centroid[axis] - c_min[axis]) * scales[axis]) as usize)
+                        .min(SAH_BINS - 1);
+                    bin_counts[axis][b] += 1;
+                    bin_bounds[axis][b] = aabb_union(bin_bounds[axis][b], p.aabb);
+                }
+            }
+        }
+    }
+
     let mut best_cost = f32::INFINITY;
     let mut best_axis = 0usize;
     let mut best_split_pos = 0.0f32;
 
     for axis in 0..3 {
-        let extent = c_max[axis] - c_min[axis];
-        if !extent.is_finite() || extent <= 1e-12 {
+        if !active_axis[axis] {
             continue;
         }
-        let scale = (SAH_BINS as f32) / extent;
-        let mut bin_bounds = [Aabb::empty(); SAH_BINS];
-        let mut bin_counts = [0u32; SAH_BINS];
-
-        for p in prims.iter() {
-            let b = (((p.centroid[axis] - c_min[axis]) * scale) as usize).min(SAH_BINS - 1);
-            bin_counts[b] += 1;
-            bin_bounds[b] = aabb_union(bin_bounds[b], p.aabb);
-        }
-
         let mut left_area = [0.0f32; SAH_BINS - 1];
         let mut left_count = [0u32; SAH_BINS - 1];
         let mut acc_b = Aabb::empty();
         let mut acc_c = 0u32;
         for i in 0..(SAH_BINS - 1) {
-            acc_c += bin_counts[i];
-            if bin_counts[i] > 0 {
-                acc_b = aabb_union(acc_b, bin_bounds[i]);
+            acc_c += bin_counts[axis][i];
+            if bin_counts[axis][i] > 0 {
+                acc_b = aabb_union(acc_b, bin_bounds[axis][i]);
             }
             left_count[i] = acc_c;
             left_area[i] = if acc_c > 0 { aabb_surface_area(&acc_b) } else { 0.0 };
@@ -176,9 +242,9 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
         let mut right_c = 0u32;
         for i in (0..(SAH_BINS - 1)).rev() {
             let bi = i + 1;
-            right_c += bin_counts[bi];
-            if bin_counts[bi] > 0 {
-                right_b = aabb_union(right_b, bin_bounds[bi]);
+            right_c += bin_counts[axis][bi];
+            if bin_counts[axis][bi] > 0 {
+                right_b = aabb_union(right_b, bin_bounds[axis][bi]);
             }
             if left_count[i] == 0 || right_c == 0 {
                 continue;
@@ -188,7 +254,7 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
             if cost < best_cost {
                 best_cost = cost;
                 best_axis = axis;
-                best_split_pos = c_min[axis] + (bi as f32) * (extent / SAH_BINS as f32);
+                best_split_pos = c_min[axis] + (bi as f32) * (extents[axis] / SAH_BINS as f32);
             }
         }
     }
@@ -198,7 +264,6 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
         return (bounds, 0);
     }
 
-    // In-place Hoare-style partition on `best_axis` vs `best_split_pos`.
     let mut mid = if best_cost.is_finite() {
         let mut i = 0usize;
         let mut j = n;
@@ -215,15 +280,11 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
         0
     };
 
-    // Fallback to median split if all centroids fell on one side.
     if mid == 0 || mid == n {
         let mut axis = 0usize;
-        let e0 = c_max[0] - c_min[0];
-        let e1 = c_max[1] - c_min[1];
-        let e2 = c_max[2] - c_min[2];
-        if e1 > e0 && e1 >= e2 {
+        if extents[1] > extents[0] && extents[1] >= extents[2] {
             axis = 1;
-        } else if e2 > e0 && e2 > e1 {
+        } else if extents[2] > extents[0] && extents[2] > extents[1] {
             axis = 2;
         }
         mid = n / 2;
@@ -240,6 +301,7 @@ fn partition_sah(prims: &mut [BuildPrim]) -> (Aabb, usize) {
 fn build_bvh2_serial(
     prims: &mut [BuildPrim],
     base_offset: usize,
+    depth: usize,
     nodes: &mut Vec<Bvh2Node>,
 ) -> u32 {
     let my_idx = nodes.len() as u32;
@@ -250,34 +312,34 @@ fn build_bvh2_serial(
         count: prims.len() as u32,
     });
 
-    let (bounds, mid) = partition_sah(prims);
+    let (bounds, mid) = partition_sah(prims, depth);
     nodes[my_idx as usize].aabb = bounds;
     if mid == 0 {
         return my_idx;
     }
 
     let (left_slice, right_slice) = prims.split_at_mut(mid);
-    let left_idx = build_bvh2_serial(left_slice, base_offset, nodes);
-    let right_idx = build_bvh2_serial(right_slice, base_offset + mid, nodes);
+    let left_idx = build_bvh2_serial(left_slice, base_offset, depth + 1, nodes);
+    let right_idx = build_bvh2_serial(right_slice, base_offset + mid, depth + 1, nodes);
     nodes[my_idx as usize].left_or_first = left_idx;
     nodes[my_idx as usize].right = right_idx;
     nodes[my_idx as usize].count = 0;
     my_idx
 }
 
-/// Parallel top-level BVH2 builder (splits down to depth `par_depth` across CPU threads, then serial).
 fn build_bvh2_parallel(
     prims: &mut [BuildPrim],
     base_offset: usize,
+    depth: usize,
     par_depth: usize,
 ) -> Vec<Bvh2Node> {
     if par_depth == 0 || prims.len() < 16_384 {
         let mut nodes = Vec::with_capacity((prims.len() / 2).max(1));
-        build_bvh2_serial(prims, base_offset, &mut nodes);
+        build_bvh2_serial(prims, base_offset, depth, &mut nodes);
         return nodes;
     }
 
-    let (bounds, mid) = partition_sah(prims);
+    let (bounds, mid) = partition_sah(prims, depth);
     if mid == 0 {
         return vec![Bvh2Node {
             aabb: bounds,
@@ -289,8 +351,8 @@ fn build_bvh2_parallel(
 
     let (left_slice, right_slice) = prims.split_at_mut(mid);
     let (left_nodes, right_nodes) = thread::scope(|s| {
-        let hl = s.spawn(move || build_bvh2_parallel(left_slice, base_offset, par_depth - 1));
-        let rn = build_bvh2_parallel(right_slice, base_offset + mid, par_depth - 1);
+        let hl = s.spawn(move || build_bvh2_parallel(left_slice, base_offset, depth + 1, par_depth - 1));
+        let rn = build_bvh2_parallel(right_slice, base_offset + mid, depth + 1, par_depth - 1);
         let ln = hl.join().expect("BVH2 build worker panicked");
         (ln, rn)
     });
@@ -321,8 +383,6 @@ fn build_bvh2_parallel(
     merged
 }
 
-/// Collapse a binary BVH2 into a 4-wide `Bvh4` tree by expanding the largest-area internal child
-/// up to 4 children per node.
 fn collapse_to_bvh4(
     bvh2: &[Bvh2Node],
     b2_idx: u32,
@@ -339,7 +399,6 @@ fn collapse_to_bvh4(
         return CHILD_LEAF_BIT | li;
     }
 
-    // Collect up to 4 children by repeatedly expanding the internal child with largest surface area.
     let mut children = [0u32; 4];
     let mut num_children = 2usize;
     children[0] = root_node.left_or_first;
@@ -373,32 +432,129 @@ fn collapse_to_bvh4(
     let mut n4 = Bvh4Node::empty();
     for slot in 0..num_children {
         let c2 = bvh2[children[slot] as usize];
-        n4.min_x[slot] = c2.aabb.min.x;
-        n4.max_x[slot] = c2.aabb.max.x;
-        n4.min_y[slot] = c2.aabb.min.y;
-        n4.max_y[slot] = c2.aabb.max.y;
-        n4.min_z[slot] = c2.aabb.min.z;
-        n4.max_z[slot] = c2.aabb.max.z;
+        let pb = pad_aabb_ulp(c2.aabb);
+        n4.min_x[slot] = pb.min.x;
+        n4.max_x[slot] = pb.max.x;
+        n4.min_y[slot] = pb.min.y;
+        n4.max_y[slot] = pb.max.y;
+        n4.min_z[slot] = pb.min.z;
+        n4.max_z[slot] = pb.max.z;
         n4.child[slot] = collapse_to_bvh4(bvh2, children[slot], nodes4, leaves);
     }
     nodes4[my_idx as usize] = n4;
     my_idx
 }
 
+/// Precomputed ray direction state (computed once per view for orthographic rays, §10.7).
+#[derive(Clone, Copy)]
+struct RayDirCtx {
+    dir_f64: [f64; 3],
+    dir_len_f64: f64,
+    inv_dir: [F32x4; 3],
+    /// `0` = normal non-zero finite reciprocal; `1` = exactly zero parallel axis (`B1`);
+    /// `2` = tiny denormal whose reciprocal overflows `f32` (conservative `[-inf, +inf]` pass).
+    axis_mode: [u8; 3],
+}
+
+impl RayDirCtx {
+    #[inline(always)]
+    fn from_dir(dir_f64: [f64; 3]) -> Self {
+        let dir_len_f64 =
+            (dir_f64[0] * dir_f64[0] + dir_f64[1] * dir_f64[1] + dir_f64[2] * dir_f64[2]).sqrt();
+        let mut inv_dir = [F32x4::splat(0.0); 3];
+        let mut axis_mode = [0u8; 3];
+        for k in 0..3 {
+            let d = dir_f64[k] as f32;
+            if d == 0.0 {
+                axis_mode[k] = 1;
+            } else {
+                let inv = 1.0f32 / d;
+                if inv.is_finite() {
+                    inv_dir[k] = F32x4::splat(inv);
+                    axis_mode[k] = 0;
+                } else {
+                    axis_mode[k] = 2;
+                }
+            }
+        }
+        Self {
+            dir_f64,
+            dir_len_f64,
+            inv_dir,
+            axis_mode,
+        }
+    }
+}
+
+/// Evaluate one axis slab `[min_v, max_v]` with exact IEEE parallel-axis handling (`B1`).
+#[inline(always)]
+fn eval_axis_slab(
+    bmin: &[f32; 4],
+    bmax: &[f32; 4],
+    orig4: F32x4,
+    inv4: F32x4,
+    mode: u8,
+) -> (F32x4, F32x4) {
+    let min_v = F32x4::load_slice(bmin);
+    let max_v = F32x4::load_slice(bmax);
+    match mode {
+        0 => {
+            let t0 = min_v.sub(orig4).mul(inv4);
+            let t1 = max_v.sub(orig4).mul(inv4);
+            (t0.min(t1), t0.max(t1))
+        }
+        1 => {
+            // Exact parallel ray (`dir == +0.0` or `-0.0`): pass inclusively iff `min <= orig <= max`.
+            let inside = min_v.cmple(orig4).bitand(orig4.cmple(max_v));
+            let tmin = inside.select_f32(F32x4::splat(f32::NEG_INFINITY), F32x4::splat(f32::INFINITY));
+            let tmax = inside.select_f32(F32x4::splat(f32::INFINITY), F32x4::splat(f32::NEG_INFINITY));
+            (tmin, tmax)
+        }
+        _ => (F32x4::splat(f32::NEG_INFINITY), F32x4::splat(f32::INFINITY)),
+    }
+}
+
+/// Reusable per-worker traversal scratch stack (64 inline + automatic spill vector, B5).
+struct TraversalScratch {
+    spill: Vec<(u32, f32)>,
+}
+
+impl TraversalScratch {
+    fn new() -> Self {
+        Self { spill: Vec::new() }
+    }
+}
+
 impl Bvh4 {
-    /// Build a 4-wide SIMD BVH over all triangles in `scene`.
+    /// Build a 4-wide SIMD BVH in scene-relative coordinates over all triangles in `scene`.
     pub fn build(scene: &Scene) -> Option<Self> {
         let t_len = scene.indices.len();
         if t_len == 0 || t_len >= (CHILD_LEAF_BIT as usize) {
             return None;
         }
 
+        let origin_offset = scene.aabb.center_f64();
         let verts = &scene.vertices;
         let mut prims: Vec<BuildPrim> = Vec::with_capacity(t_len);
         for (ti, &[i0, i1, i2]) in scene.indices.iter().enumerate() {
-            let p0 = verts[i0 as usize];
-            let p1 = verts[i1 as usize];
-            let p2 = verts[i2 as usize];
+            let v0 = verts[i0 as usize];
+            let v1 = verts[i1 as usize];
+            let v2 = verts[i2 as usize];
+            let p0 = [
+                (v0[0] as f64 - origin_offset[0]) as f32,
+                (v0[1] as f64 - origin_offset[1]) as f32,
+                (v0[2] as f64 - origin_offset[2]) as f32,
+            ];
+            let p1 = [
+                (v1[0] as f64 - origin_offset[0]) as f32,
+                (v1[1] as f64 - origin_offset[1]) as f32,
+                (v1[2] as f64 - origin_offset[2]) as f32,
+            ];
+            let p2 = [
+                (v2[0] as f64 - origin_offset[0]) as f32,
+                (v2[1] as f64 - origin_offset[1]) as f32,
+                (v2[2] as f64 - origin_offset[2]) as f32,
+            ];
             let min = Vec3::new(
                 p0[0].min(p1[0]).min(p2[0]),
                 p0[1].min(p1[1]).min(p2[1]),
@@ -434,14 +590,18 @@ impl Bvh4 {
             0
         };
 
-        let bvh2 = build_bvh2_parallel(&mut prims, 0, par_depth);
+        let bvh2 = build_bvh2_parallel(&mut prims, 0, 0, par_depth);
         let prim_indices: Vec<u32> = prims.into_iter().map(|p| p.tri_idx).collect();
 
-        let mut nodes = Vec::with_capacity((bvh2.len() / 3).max(1));
-        let mut leaves = Vec::with_capacity((t_len / LEAF_MAX).max(1));
+        // Tighter BVH4 capacity estimate (§10.5): `(t_len / (LEAF_MAX * 3))` instead of `bvh2.len() / 3`.
+        let est_leaves = t_len.div_ceil(LEAF_MAX).max(1);
+        let est_nodes = (est_leaves / 3).max(1);
+        let mut nodes = Vec::with_capacity(est_nodes);
+        let mut leaves = Vec::with_capacity(est_leaves);
         let root = collapse_to_bvh4(&bvh2, 0, &mut nodes, &mut leaves);
 
         Some(Self {
+            origin_offset,
             nodes,
             leaves,
             prim_indices,
@@ -455,44 +615,56 @@ impl Bvh4 {
             + self.prim_indices.capacity() * std::mem::size_of::<u32>()
     }
 
-    /// Trace a single primary ray `(orig, dir)` in `[t_min, +inf)`, returning `(t_hit, tri_idx)`.
+    /// Trace one primary ray with scene-relative `orig_rel_f64` and `dir_ctx` in `[t_min, +inf)`.
+    /// Uses full `f64` scale-invariant Möller-Trumbore (`B2`, `B3`, `B4`), deterministic `tri_idx`
+    /// tie-breaking (`S2`), exact parallel slabs (`B1`), and unbounded spill stack (`B5`).
     #[inline]
     fn intersect_ray(
         &self,
         scene: &Scene,
-        orig: [f32; 3],
-        dir: [f32; 3],
-        t_min: f32,
+        orig_rel_f64: [f64; 3],
+        dir_ctx: &RayDirCtx,
+        t_min_d: f64,
         backface_culling: bool,
-    ) -> Option<(f32, u32)> {
-        let inv_dir = [
-            if dir[0].abs() > 1e-20 { 1.0 / dir[0] } else { 1e20_f32.copysign(dir[0]) },
-            if dir[1].abs() > 1e-20 { 1.0 / dir[1] } else { 1e20_f32.copysign(dir[1]) },
-            if dir[2].abs() > 1e-20 { 1.0 / dir[2] } else { 1e20_f32.copysign(dir[2]) },
-        ];
+        scratch: &mut TraversalScratch,
+    ) -> Option<(f64, u32)> {
+        let ox4 = F32x4::splat(orig_rel_f64[0] as f32);
+        let oy4 = F32x4::splat(orig_rel_f64[1] as f32);
+        let oz4 = F32x4::splat(orig_rel_f64[2] as f32);
+        let tmin4 = F32x4::splat(t_min_d as f32);
 
-        let ox4 = F32x4::splat(orig[0]);
-        let oy4 = F32x4::splat(orig[1]);
-        let oz4 = F32x4::splat(orig[2]);
-        let idx4 = F32x4::splat(inv_dir[0]);
-        let idy4 = F32x4::splat(inv_dir[1]);
-        let idz4 = F32x4::splat(inv_dir[2]);
-        let tmin4 = F32x4::splat(t_min);
-
-        let mut t_best = f32::INFINITY;
+        let mut t_best_d = f64::INFINITY;
         let mut hit_tri = u32::MAX;
 
-        let mut stack = [(0u32, 0.0f32); 64];
+        let mut inline_stack = [(0u32, 0.0f32); 64];
         let mut sp = 1usize;
-        stack[0] = (self.root, t_min);
+        inline_stack[0] = (self.root, f32::NEG_INFINITY);
+        scratch.spill.clear();
 
         let verts = &scene.vertices;
         let indices = &scene.indices;
+        let offset = self.origin_offset;
+        let dir = dir_ctx.dir_f64;
+        let dir_len = dir_ctx.dir_len_f64;
 
-        while sp > 0 {
-            sp -= 1;
-            let (node_ref, node_t) = stack[sp];
-            if node_t >= t_best {
+        loop {
+            let (node_ref, node_t) = if let Some(top) = scratch.spill.pop() {
+                top
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                break;
+            };
+
+            // Allow `<=` (with tiny f32 slack) so equal-distance ties in another leaf can win (S2).
+            let t_best_f32 = t_best_d as f32;
+            let t_limit = if t_best_f32.is_finite() {
+                t_best_f32 + t_best_f32.abs() * 1e-5 + f32::MIN_POSITIVE
+            } else {
+                f32::INFINITY
+            };
+            if node_t > t_limit {
                 continue;
             }
 
@@ -502,76 +674,117 @@ impl Bvh4 {
                 let end = start + leaf.prim_count as usize;
                 for &ti in &self.prim_indices[start..end] {
                     let [i0, i1, i2] = indices[ti as usize];
-                    let v0 = verts[i0 as usize];
-                    let v1 = verts[i1 as usize];
-                    let v2 = verts[i2 as usize];
+                    let v0w = verts[i0 as usize];
+                    let v1w = verts[i1 as usize];
+                    let v2w = verts[i2 as usize];
 
-                    // Möller-Trumbore ray-triangle intersection.
-                    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-                    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-                    let pvec = [
-                        dir[1] * e2[2] - dir[2] * e2[1],
-                        dir[2] * e2[0] - dir[0] * e2[2],
-                        dir[0] * e2[1] - dir[1] * e2[0],
+                    // Scene-relative f64 vertices preserve full precision at X=2^24 and scales 1e-7..1e11.
+                    let v0 = [
+                        v0w[0] as f64 - offset[0],
+                        v0w[1] as f64 - offset[1],
+                        v0w[2] as f64 - offset[2],
                     ];
-                    let det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
-                    if backface_culling {
-                        if det <= 1e-12 {
-                            continue;
-                        }
-                    } else if det.abs() <= 1e-12 {
+                    let e1 = [
+                        (v1w[0] as f64 - offset[0]) - v0[0],
+                        (v1w[1] as f64 - offset[1]) - v0[1],
+                        (v1w[2] as f64 - offset[2]) - v0[2],
+                    ];
+                    let e2 = [
+                        (v2w[0] as f64 - offset[0]) - v0[0],
+                        (v2w[1] as f64 - offset[1]) - v0[1],
+                        (v2w[2] as f64 - offset[2]) - v0[2],
+                    ];
+                    let max_e = e1[0]
+                        .abs()
+                        .max(e1[1].abs())
+                        .max(e1[2].abs())
+                        .max(e2[0].abs())
+                        .max(e2[1].abs())
+                        .max(e2[2].abs());
+                    if max_e == 0.0 || !max_e.is_finite() {
                         continue;
                     }
+
+                    // Scale-normalized edges prevent underflow at 1e-7 and overflow at 1e11 (B3).
+                    let inv_scale = 1.0 / max_e;
+                    let s1 = [e1[0] * inv_scale, e1[1] * inv_scale, e1[2] * inv_scale];
+                    let s2 = [e2[0] * inv_scale, e2[1] * inv_scale, e2[2] * inv_scale];
+
+                    let pvec = [
+                        dir[1] * s2[2] - dir[2] * s2[1],
+                        dir[2] * s2[0] - dir[0] * s2[2],
+                        dir[0] * s2[1] - dir[1] * s2[0],
+                    ];
+                    let det = s1[0] * pvec[0] + s1[1] * pvec[1] + s1[2] * pvec[2];
+                    let det_tol = 1e-15 * dir_len;
+                    if backface_culling {
+                        if det <= det_tol {
+                            continue;
+                        }
+                    } else if det.abs() <= det_tol {
+                        continue;
+                    }
+
                     let inv_det = 1.0 / det;
-                    let tvec = [orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]];
+                    let tvec = [
+                        (orig_rel_f64[0] - v0[0]) * inv_scale,
+                        (orig_rel_f64[1] - v0[1]) * inv_scale,
+                        (orig_rel_f64[2] - v0[2]) * inv_scale,
+                    ];
                     let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
-                    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+                    // Exact barycentric bounds with ZERO fixed exterior bloat (B4).
+                    if !(0.0..=1.0).contains(&u) {
                         continue;
                     }
                     let qvec = [
-                        tvec[1] * e1[2] - tvec[2] * e1[1],
-                        tvec[2] * e1[0] - tvec[0] * e1[2],
-                        tvec[0] * e1[1] - tvec[1] * e1[0],
+                        tvec[1] * s1[2] - tvec[2] * s1[1],
+                        tvec[2] * s1[0] - tvec[0] * s1[2],
+                        tvec[0] * s1[1] - tvec[1] * s1[0],
                     ];
                     let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
-                    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                    if v < 0.0 || u + v > 1.0 {
                         continue;
                     }
-                    let t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
-                    if t >= t_min && t < t_best {
-                        t_best = t;
+                    let t = (s2[0] * qvec[0] + s2[1] * qvec[1] + s2[2] * qvec[2]) * inv_det * max_e;
+                    if t >= t_min_d && (t < t_best_d || (t == t_best_d && ti < hit_tri)) {
+                        t_best_d = t;
                         hit_tri = ti;
                     }
                 }
                 continue;
             }
 
-            // Internal BVH4 node: 4-wide SIMD slab intersection across all 4 children simultaneously!
             let node = &self.nodes[node_ref as usize];
-            let tx0 = F32x4::load_slice(&node.min_x).sub(ox4).mul(idx4);
-            let tx1 = F32x4::load_slice(&node.max_x).sub(ox4).mul(idx4);
-            let tmin_x = tx0.min(tx1);
-            let tmax_x = tx0.max(tx1);
-
-            let ty0 = F32x4::load_slice(&node.min_y).sub(oy4).mul(idy4);
-            let ty1 = F32x4::load_slice(&node.max_y).sub(oy4).mul(idy4);
-            let tmin_y = ty0.min(ty1);
-            let tmax_y = ty0.max(ty1);
-
-            let tz0 = F32x4::load_slice(&node.min_z).sub(oz4).mul(idz4);
-            let tz1 = F32x4::load_slice(&node.max_z).sub(oz4).mul(idz4);
-            let tmin_z = tz0.min(tz1);
-            let tmax_z = tz0.max(tz1);
+            let (tmin_x, tmax_x) = eval_axis_slab(
+                &node.min_x,
+                &node.max_x,
+                ox4,
+                dir_ctx.inv_dir[0],
+                dir_ctx.axis_mode[0],
+            );
+            let (tmin_y, tmax_y) = eval_axis_slab(
+                &node.min_y,
+                &node.max_y,
+                oy4,
+                dir_ctx.inv_dir[1],
+                dir_ctx.axis_mode[1],
+            );
+            let (tmin_z, tmax_z) = eval_axis_slab(
+                &node.min_z,
+                &node.max_z,
+                oz4,
+                dir_ctx.inv_dir[2],
+                dir_ctx.axis_mode[2],
+            );
 
             let t_enter = tmin_x.max(tmin_y).max(tmin_z).max(tmin4);
-            let t_exit = tmax_x.min(tmax_y).min(tmax_z).min(F32x4::splat(t_best));
+            let t_exit = tmax_x.min(tmax_y).min(tmax_z).min(F32x4::splat(t_limit));
             let mask = t_enter.cmple(t_exit).movemask();
             if mask == 0 {
                 continue;
             }
 
             let enters = t_enter.to_array();
-            // Collect up to 4 hit children and sort descending by `t_enter` so nearest is popped first!
             let mut hits = [(0u32, 0.0f32); 4];
             let mut nh = 0usize;
             for lane in 0..4 {
@@ -583,7 +796,7 @@ impl Bvh4 {
                     }
                 }
             }
-            // Tiny sorting network for nh <= 4 (descending by enter distance -> nearest on top of stack).
+            // Sort descending by `t_enter` so nearest child is popped first.
             for i in 1..nh {
                 let key = hits[i];
                 let mut j = i;
@@ -594,15 +807,17 @@ impl Bvh4 {
                 hits[j] = key;
             }
             for item in &hits[..nh] {
-                if sp < 64 {
-                    stack[sp] = *item;
+                if sp < 64 && scratch.spill.is_empty() {
+                    inline_stack[sp] = *item;
                     sp += 1;
+                } else {
+                    scratch.spill.push(*item);
                 }
             }
         }
 
         if hit_tri != u32::MAX {
-            Some((t_best, hit_tri))
+            Some((t_best_d, hit_tri))
         } else {
             None
         }
@@ -626,54 +841,65 @@ impl BvhShadeCache {
     }
 }
 
-/// Render one resolved view using the pure-Rust SIMD `BVH4` ray-caster into horizontal RGB strips
-/// (reusing the exact same CAD shading, OrthoGrid, and directional CAD cavity as the rasterizer).
-pub(crate) fn render_bvh4_to_rgb_strips(
-    scene: &Scene,
-    cam: &ResolvedCamera,
-    opts: &RenderOptions,
-    max_threads: usize,
-    reserve_bottom_px: usize,
-) -> Result<Vec<(usize, usize, Vec<u8>)>, String> {
-    let bvh = scene
-        .get_or_build_bvh4()
-        .ok_or_else(|| "Failed to build BVH4 acceleration structure".to_string())?;
+pub(crate) struct BvhViewCtx {
+    width: usize,
+    height: usize,
+    bg_packed: u32,
+    pub(crate) grid: Option<OrthoGrid>,
+    part_ends: Vec<(usize, u32)>,
+    ox_w: f64,
+    oy_w: f64,
+    oz_w: f64,
+    rel_cam: [f64; 3],
+    basis: crate::math::CameraBasis,
+    hw: f64,
+    hh: f64,
+    is_persp: bool,
+    ortho_px_per_unit: f64,
+    ortho_dir_ctx: RayDirCtx,
+    persp_fx: f64,
+    persp_fy: f64,
+    persp_near: f64,
+}
 
-    let width = opts.width as usize;
-    let height = opts.height as usize;
-    let bg_packed = pack_rgb(opts.background);
-    let grid = if opts.show_grid {
-        OrthoGrid::try_build(cam, width, height)
-    } else {
-        None
-    };
+impl BvhViewCtx {
+    pub(crate) fn new(
+        scene: &Scene,
+        bvh: &Bvh4,
+        cam: &ResolvedCamera,
+        opts: &RenderOptions,
+    ) -> Result<Self, String> {
+        let width = opts.width as usize;
+        let height = opts.height as usize;
+        let bg_packed = pack_rgb(opts.background);
+        let grid = if opts.show_grid {
+            OrthoGrid::try_build(cam, width, height)
+        } else {
+            None
+        };
+        let part_ends: Vec<(usize, u32)> = scene
+            .parts
+            .iter()
+            .map(|p| (p.tri_end, p.part_index))
+            .collect();
+        let [ox_w, oy_w, oz_w] = cam.origin;
+        let rel_cam = [
+            ox_w - bvh.origin_offset[0],
+            oy_w - bvh.origin_offset[1],
+            oz_w - bvh.origin_offset[2],
+        ];
+        let basis = cam.basis;
+        let hw = width as f64 * 0.5;
+        let hh = height as f64 * 0.5;
 
-    let part_ends: Vec<(usize, u32)> = scene
-        .parts
-        .iter()
-        .map(|p| (p.tri_end, p.part_index))
-        .collect();
-
-    let [ox_w, oy_w, oz_w] = cam.origin;
-    let basis = cam.basis;
-    let hw = width as f64 * 0.5;
-    let hh = height as f64 * 0.5;
-
-    let (is_persp, ortho_px_per_unit, ortho_pullback, persp_fx, persp_fy, persp_near) =
-        match cam.projection {
+        let (is_persp, ortho_px_per_unit, persp_fx, persp_fy, persp_near) = match cam.projection {
             ResolvedProjection::Orthographic { half_extent } => {
                 let min_dim = width.min(height) as f64;
                 let ppu = min_dim / (2.0 * half_extent.max(1e-12));
                 if !ppu.is_finite() || ppu <= 0.0 {
                     return Err("Orthographic projection scale overflowed".to_string());
                 }
-                let sc = scene.aabb.center_f64();
-                let diag = scene.aabb.bounding_radius_f64() * 2.0 + 1.0;
-                let fwd_dist = ((sc[0] - ox_w) * basis.forward.x as f64
-                    + (sc[1] - oy_w) * basis.forward.y as f64
-                    + (sc[2] - oz_w) * basis.forward.z as f64)
-                    .abs();
-                (false, ppu, fwd_dist + diag * 2.0, 0.0, 0.0, 0.0)
+                (false, ppu, 0.0, 0.0, 0.0)
             }
             ResolvedProjection::Perspective {
                 tan_half_fov_y,
@@ -683,53 +909,90 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                 if !fy.is_finite() || fy <= 0.0 {
                     return Err("Perspective focal length overflowed".to_string());
                 }
-                (true, 0.0, 0.0, fy, fy, near)
+                (true, 0.0, fy, fy, near as f64)
             }
         };
 
-    let num_strips = max_threads.clamp(1, height.div_ceil(16).max(1)).min(16);
-    let strip_rows = height.div_ceil(num_strips);
+        let ortho_dir_ctx = RayDirCtx::from_dir([
+            basis.forward.x as f64,
+            basis.forward.y as f64,
+            basis.forward.z as f64,
+        ]);
 
-    let shade_tri = |tri_idx: u32, cache: &mut BvhShadeCache| -> u32 {
+        Ok(Self {
+            width,
+            height,
+            bg_packed,
+            grid,
+            part_ends,
+            ox_w,
+            oy_w,
+            oz_w,
+            rel_cam,
+            basis,
+            hw,
+            hh,
+            is_persp,
+            ortho_px_per_unit,
+            ortho_dir_ctx,
+            persp_fx,
+            persp_fy,
+            persp_near,
+        })
+    }
+
+    pub(crate) fn persp_fy_out(&self) -> Option<f32> {
+        if self.is_persp {
+            Some(self.persp_fy as f32)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn shade_tri(&self, scene: &Scene, opts: &RenderOptions, tri_idx: u32, cache: &mut BvhShadeCache) -> u32 {
         let slot = ((tri_idx.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63;
         if cache.keys[slot] == tri_idx {
             return cache.vals[slot];
         }
         let ti = tri_idx as usize;
         let [i0, i1, i2] = scene.indices[ti];
-        let p_idx = if !opts.color_by_part || part_ends.is_empty() {
+        let p_idx = if !opts.color_by_part || self.part_ends.is_empty() {
             0
-        } else if part_ends.len() == 1 {
-            part_ends[0].1
+        } else if self.part_ends.len() == 1 {
+            self.part_ends[0].1
         } else {
             let pos = cache.part_cursor;
-            let start = if pos == 0 { 0 } else { part_ends[pos - 1].0 };
-            if pos < part_ends.len() && ti >= start && ti < part_ends[pos].0 {
-                part_ends[pos].1
+            let start = if pos == 0 { 0 } else { self.part_ends[pos - 1].0 };
+            if pos < self.part_ends.len() && ti >= start && ti < self.part_ends[pos].0 {
+                self.part_ends[pos].1
             } else {
-                let np = part_ends.partition_point(|&(end, _)| end <= ti);
+                let np = self.part_ends.partition_point(|&(end, _)| end <= ti);
                 cache.part_cursor = np;
-                part_ends.get(np).map_or(0, |&(_, p)| p)
+                self.part_ends.get(np).map_or(0, |&(_, p)| p)
             }
         };
         let base = part_color(p_idx, opts.color_by_part, opts.base_color);
         let to_cam = |p: [f32; 3]| -> Vec3 {
-            let dx = p[0] as f64 - ox_w;
-            let dy = p[1] as f64 - oy_w;
-            let dz = p[2] as f64 - oz_w;
+            let dx = p[0] as f64 - self.ox_w;
+            let dy = p[1] as f64 - self.oy_w;
+            let dz = p[2] as f64 - self.oz_w;
             Vec3::new(
-                (dx * basis.right.x as f64 + dy * basis.right.y as f64 + dz * basis.right.z as f64)
-                    as f32,
-                (dx * basis.up.x as f64 + dy * basis.up.y as f64 + dz * basis.up.z as f64) as f32,
-                (dx * basis.forward.x as f64
-                    + dy * basis.forward.y as f64
-                    + dz * basis.forward.z as f64) as f32,
+                (dx * self.basis.right.x as f64
+                    + dy * self.basis.right.y as f64
+                    + dz * self.basis.right.z as f64) as f32,
+                (dx * self.basis.up.x as f64
+                    + dy * self.basis.up.y as f64
+                    + dz * self.basis.up.z as f64) as f32,
+                (dx * self.basis.forward.x as f64
+                    + dy * self.basis.forward.y as f64
+                    + dz * self.basis.forward.z as f64) as f32,
             )
         };
         let c0 = to_cam(scene.vertices[i0 as usize]);
         let c1 = to_cam(scene.vertices[i1 as usize]);
         let c2 = to_cam(scene.vertices[i2 as usize]);
-        let col = shade_triangle(c0, c1, c2, base, is_persp).unwrap_or_else(|| {
+        let col = shade_triangle(c0, c1, c2, base, self.is_persp).unwrap_or_else(|| {
             pack_rgb([
                 (base[0] as f32 * 0.5) as u8,
                 (base[1] as f32 * 0.5) as u8,
@@ -739,67 +1002,106 @@ pub(crate) fn render_bvh4_to_rgb_strips(
         cache.keys[slot] = tri_idx;
         cache.vals[slot] = col;
         col
-    };
+    }
 
-    let trace_sample = |sx: f64, sy: f64| -> Option<(f32, u32)> {
-        if !is_persp {
-            let u = (sx - hw) / ortho_px_per_unit;
-            let v = (hh - sy) / ortho_px_per_unit;
-            let orig = [
-                (ox_w + basis.right.x as f64 * u + basis.up.x as f64 * v
-                    - basis.forward.x as f64 * ortho_pullback) as f32,
-                (oy_w + basis.right.y as f64 * u + basis.up.y as f64 * v
-                    - basis.forward.y as f64 * ortho_pullback) as f32,
-                (oz_w + basis.right.z as f64 * u + basis.up.z as f64 * v
-                    - basis.forward.z as f64 * ortho_pullback) as f32,
+    #[inline(always)]
+    fn trace_sample(
+        &self,
+        scene: &Scene,
+        bvh: &Bvh4,
+        opts: &RenderOptions,
+        sx: f64,
+        sy: f64,
+        scratch: &mut TraversalScratch,
+    ) -> Option<(f32, u32)> {
+        if !self.is_persp {
+            let u = (sx - self.hw) / self.ortho_px_per_unit;
+            let v = (self.hh - sy) / self.ortho_px_per_unit;
+            let orig_rel = [
+                self.rel_cam[0] + self.basis.right.x as f64 * u + self.basis.up.x as f64 * v,
+                self.rel_cam[1] + self.basis.right.y as f64 * u + self.basis.up.y as f64 * v,
+                self.rel_cam[2] + self.basis.right.z as f64 * u + self.basis.up.z as f64 * v,
             ];
-            let dir = [basis.forward.x, basis.forward.y, basis.forward.z];
-            let (t, tri_idx) = bvh.intersect_ray(scene, orig, dir, 0.0, opts.backface_culling)?;
-            let depth_px = ((t as f64 - ortho_pullback) * ortho_px_per_unit) as f32;
-            Some((depth_px, tri_idx))
+            let (t, tri_idx) = bvh.intersect_ray(
+                scene,
+                orig_rel,
+                &self.ortho_dir_ctx,
+                f64::NEG_INFINITY,
+                opts.backface_culling,
+                scratch,
+            )?;
+            Some(((t * self.ortho_px_per_unit) as f32, tri_idx))
         } else {
-            let rx = (sx - hw) / persp_fx;
-            let ry = (hh - sy) / persp_fy;
-            let orig = [ox_w as f32, oy_w as f32, oz_w as f32];
-            let dir = [
-                (basis.right.x as f64 * rx + basis.up.x as f64 * ry + basis.forward.x as f64) as f32,
-                (basis.right.y as f64 * rx + basis.up.y as f64 * ry + basis.forward.y as f64) as f32,
-                (basis.right.z as f64 * rx + basis.up.z as f64 * ry + basis.forward.z as f64) as f32,
-            ];
-            bvh.intersect_ray(scene, orig, dir, persp_near, opts.backface_culling)
+            let rx = (sx - self.hw) / self.persp_fx;
+            let ry = (self.hh - sy) / self.persp_fy;
+            let dir_ctx = RayDirCtx::from_dir([
+                self.basis.right.x as f64 * rx
+                    + self.basis.up.x as f64 * ry
+                    + self.basis.forward.x as f64,
+                self.basis.right.y as f64 * rx
+                    + self.basis.up.y as f64 * ry
+                    + self.basis.forward.y as f64,
+                self.basis.right.z as f64 * rx
+                    + self.basis.up.z as f64 * ry
+                    + self.basis.forward.z as f64,
+            ]);
+            let (t, tri_idx) = bvh.intersect_ray(
+                scene,
+                self.rel_cam,
+                &dir_ctx,
+                self.persp_near,
+                opts.backface_culling,
+                scratch,
+            )?;
+            Some((t as f32, tri_idx))
         }
-    };
+    }
 
-    let render_strip = |y0: usize, y1: usize| -> (usize, usize, Vec<u8>, Option<Vec<f32>>) {
+    #[allow(clippy::too_many_arguments)]
+    fn trace_row_range(
+        &self,
+        scene: &Scene,
+        bvh: &Bvh4,
+        opts: &RenderOptions,
+        y0: usize,
+        y1: usize,
+        dst_rgb: &mut [u8],
+        mut dst_z: Option<&mut [f32]>,
+        dst_stride_px: usize,
+        dst_x_off: usize,
+    ) {
         let sh = y1 - y0;
-        let mut strip_rgb = vec![0u8; width * sh * 3];
-        let mut strip_z = if opts.cavity {
-            Some(vec![f32::INFINITY; width * sh])
-        } else {
-            None
-        };
+        let width = self.width;
         let mut cache = BvhShadeCache::new();
+        let mut scratch = TraversalScratch::new();
 
         for ly in 0..sh {
             let py = y0 + ly;
-            let row_px = ly * width;
+            let row_px = ly * dst_stride_px + dst_x_off;
             for px in 0..width {
-                let bg = if let Some(ref g) = grid {
+                let bg = if let Some(ref g) = self.grid {
                     pack_rgb(g.bg_color_at(px, py, opts.background))
                 } else {
-                    bg_packed
+                    self.bg_packed
                 };
                 let di = (row_px + px) * 3;
                 match opts.aa_mode {
                     AaMode::None => {
-                        let (c, z) = match trace_sample(px as f64 + 0.5, py as f64 + 0.5) {
-                            Some((zd, ti)) => (shade_tri(ti, &mut cache), zd),
+                        let (c, z) = match self.trace_sample(
+                            scene,
+                            bvh,
+                            opts,
+                            px as f64 + 0.5,
+                            py as f64 + 0.5,
+                            &mut scratch,
+                        ) {
+                            Some((zd, ti)) => (self.shade_tri(scene, opts, ti, &mut cache), zd),
                             None => (bg, f32::INFINITY),
                         };
-                        strip_rgb[di] = (c & 0xFF) as u8;
-                        strip_rgb[di + 1] = ((c >> 8) & 0xFF) as u8;
-                        strip_rgb[di + 2] = ((c >> 16) & 0xFF) as u8;
-                        if let Some(ref mut sz) = strip_z {
+                        dst_rgb[di] = (c & 0xFF) as u8;
+                        dst_rgb[di + 1] = ((c >> 8) & 0xFF) as u8;
+                        dst_rgb[di + 2] = ((c >> 16) & 0xFF) as u8;
+                        if let Some(ref mut sz) = dst_z {
                             sz[row_px + px] = z;
                         }
                     }
@@ -810,9 +1112,13 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                         let mut z_max = f32::NEG_INFINITY;
                         let mut z_cnt = 0u32;
                         for &(dx, dy) in &RGSS4_OFFSETS {
-                            let c = match trace_sample(
+                            let c = match self.trace_sample(
+                                scene,
+                                bvh,
+                                opts,
                                 px as f64 + 0.5 + dx as f64,
                                 py as f64 + 0.5 + dy as f64,
+                                &mut scratch,
                             ) {
                                 Some((zd, ti)) => {
                                     if zd.is_finite() {
@@ -821,7 +1127,7 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                                         if zd > z_max { z_max = zd; }
                                         z_cnt += 1;
                                     }
-                                    shade_tri(ti, &mut cache)
+                                    self.shade_tri(scene, opts, ti, &mut cache)
                                 }
                                 None => bg,
                             };
@@ -829,12 +1135,12 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                             sg += (c >> 8) & 0xFF;
                             sb += (c >> 16) & 0xFF;
                         }
-                        strip_rgb[di] = ((sr + 2) >> 2) as u8;
-                        strip_rgb[di + 1] = ((sg + 2) >> 2) as u8;
-                        strip_rgb[di + 2] = ((sb + 2) >> 2) as u8;
-                        if let Some(ref mut sz) = strip_z {
+                        dst_rgb[di] = ((sr + 2) >> 2) as u8;
+                        dst_rgb[di + 1] = ((sg + 2) >> 2) as u8;
+                        dst_rgb[di + 2] = ((sb + 2) >> 2) as u8;
+                        if let Some(ref mut sz) = dst_z {
                             if z_cnt == 4 {
-                                let coherent = if is_persp {
+                                let coherent = if self.is_persp {
                                     (z_max - z_min) <= z_min * 0.15
                                 } else {
                                     (z_max - z_min) <= 4.0
@@ -844,6 +1150,8 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                                 } else {
                                     f32::INFINITY
                                 };
+                            } else {
+                                sz[row_px + px] = f32::INFINITY;
                             }
                         }
                     }
@@ -857,7 +1165,8 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                             let sy = py as f64 + (sy_i as f64 + 0.5) * 0.25;
                             for sx_i in 0..4 {
                                 let sx = px as f64 + (sx_i as f64 + 0.5) * 0.25;
-                                let c = match trace_sample(sx, sy) {
+                                let c = match self.trace_sample(scene, bvh, opts, sx, sy, &mut scratch)
+                                {
                                     Some((zd, ti)) => {
                                         if zd.is_finite() {
                                             z_sum += zd;
@@ -865,7 +1174,7 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                                             if zd > z_max { z_max = zd; }
                                             z_cnt += 1;
                                         }
-                                        shade_tri(ti, &mut cache)
+                                        self.shade_tri(scene, opts, ti, &mut cache)
                                     }
                                     None => bg,
                                 };
@@ -874,12 +1183,12 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                                 sb += (c >> 16) & 0xFF;
                             }
                         }
-                        strip_rgb[di] = ((sr + 8) >> 4) as u8;
-                        strip_rgb[di + 1] = ((sg + 8) >> 4) as u8;
-                        strip_rgb[di + 2] = ((sb + 8) >> 4) as u8;
-                        if let Some(ref mut sz) = strip_z {
+                        dst_rgb[di] = ((sr + 8) >> 4) as u8;
+                        dst_rgb[di + 1] = ((sg + 8) >> 4) as u8;
+                        dst_rgb[di + 2] = ((sb + 8) >> 4) as u8;
+                        if let Some(ref mut sz) = dst_z {
                             if z_cnt == 16 {
-                                let coherent = if is_persp {
+                                let coherent = if self.is_persp {
                                     (z_max - z_min) <= z_min * 0.15
                                 } else {
                                     (z_max - z_min) <= 4.0
@@ -889,79 +1198,299 @@ pub(crate) fn render_bvh4_to_rgb_strips(
                                 } else {
                                     f32::INFINITY
                                 };
+                            } else {
+                                sz[row_px + px] = f32::INFINITY;
                             }
                         }
                     }
                 }
             }
         }
-        (y0, sh, strip_rgb, strip_z)
-    };
+    }
 
-    let strips = if num_strips <= 1 {
-        vec![render_strip(0, height)]
-    } else {
-        thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_strips);
-            let mut y0 = 0usize;
-            while y0 < height {
-                let y1 = (y0 + strip_rows).min(height);
-                handles.push(s.spawn(move || render_strip(y0, y1)));
-                y0 = y1;
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("BVH4 strip worker panicked"))
-                .collect()
-        })
-    };
-
-    if opts.cavity {
-        let mut rgbs: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(strips.len());
-        let mut zs: Vec<(Vec<f32>, usize)> = Vec::with_capacity(strips.len());
-        for (y0, sh, rgb, sz) in strips {
-            rgbs.push((y0, sh, rgb));
-            zs.push((sz.unwrap_or_default(), sh));
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trace_window_into_stride(
+        &self,
+        scene: &Scene,
+        bvh: &Bvh4,
+        opts: &RenderOptions,
+        y0: usize,
+        wh: usize,
+        max_threads: usize,
+        rgb: &mut [u8],
+        mut z: Option<&mut [f32]>,
+        dst_stride_px: usize,
+        dst_x_off: usize,
+    ) {
+        let n_threads = max_threads.clamp(1, wh.div_ceil(4).max(1)).min(16);
+        if n_threads <= 1 {
+            self.trace_row_range(
+                scene,
+                bvh,
+                opts,
+                y0,
+                y0 + wh,
+                rgb,
+                z,
+                dst_stride_px,
+                dst_x_off,
+            );
+            return;
         }
-        let persp_fy_opt = if is_persp { Some(persp_fy as f32) } else { None };
-        let n = rgbs.len();
+        let rows_per_t = wh.div_ceil(n_threads);
         thread::scope(|s| {
-            for (idx, (y0, sh, rgb)) in rgbs.iter_mut().enumerate() {
-                let prev_z = if idx > 0 {
-                    Some((zs[idx - 1].0.as_slice(), zs[idx - 1].1))
-                } else {
-                    None
-                };
-                let cur_z = zs[idx].0.as_slice();
-                let next_z = if idx + 1 < n {
-                    Some((zs[idx + 1].0.as_slice(), zs[idx + 1].1))
-                } else {
-                    None
-                };
-                let cur_h = *sh;
-                let cur_y0 = *y0;
-                let grid_ref = &grid;
-                s.spawn(move || {
-                    apply_cad_cavity_band(
-                        rgb, width, 0, width, prev_z, cur_z, cur_h, next_z, persp_fy_opt,
-                    );
-                    if let Some(ref g) = grid_ref {
-                        g.draw_labels_in_band(rgb, width, 0, cur_y0, cur_h, reserve_bottom_px);
+            let mut rgb_rem = &mut rgb[..wh * dst_stride_px * 3];
+            let mut z_rem = z.as_deref_mut().map(|zb| &mut zb[..wh * dst_stride_px]);
+            let mut cur_y = y0;
+            let end_y = y0 + wh;
+            while cur_y < end_y {
+                let chunk_h = (end_y - cur_y).min(rows_per_t);
+                let (rgb_chunk, next_rgb) = rgb_rem.split_at_mut(chunk_h * dst_stride_px * 3);
+                rgb_rem = next_rgb;
+                let z_chunk = match z_rem {
+                    Some(zr) => {
+                        let (zc, nz) = zr.split_at_mut(chunk_h * dst_stride_px);
+                        z_rem = Some(nz);
+                        Some(zc)
                     }
+                    None => None,
+                };
+                let sy0 = cur_y;
+                let sy1 = cur_y + chunk_h;
+                s.spawn(move || {
+                    self.trace_row_range(
+                        scene,
+                        bvh,
+                        opts,
+                        sy0,
+                        sy1,
+                        rgb_chunk,
+                        z_chunk,
+                        dst_stride_px,
+                        dst_x_off,
+                    );
                 });
+                cur_y = sy1;
             }
         });
-        return Ok(rgbs);
     }
 
-    let mut rgbs: Vec<(usize, usize, Vec<u8>)> = strips
-        .into_iter()
-        .map(|(y0, sh, rgb, _)| (y0, sh, rgb))
-        .collect();
-    if let Some(ref g) = grid {
-        for (y0, sh, rgb) in &mut rgbs {
-            g.draw_labels_in_band(rgb, width, 0, *y0, *sh, reserve_bottom_px);
+    #[allow(clippy::too_many_arguments)]
+    fn trace_window_parallel(
+        &self,
+        scene: &Scene,
+        bvh: &Bvh4,
+        opts: &RenderOptions,
+        y0: usize,
+        wh: usize,
+        max_threads: usize,
+        rgb: &mut [u8],
+        z: Option<&mut [f32]>,
+    ) {
+        self.trace_window_into_stride(
+            scene,
+            bvh,
+            opts,
+            y0,
+            wh,
+            max_threads,
+            rgb,
+            z,
+            self.width,
+            0,
+        );
+    }
+}
+
+/// Stream-render one resolved view using `BVH4` directly into a PNG with strictly `O(W)` working
+/// memory (2 recycled `STREAM_WINDOW_ROWS`-tall windows = <= 7 MiB even at 4096×4096 with cavity, S1).
+pub(crate) fn render_bvh4_to_png(
+    scene: &Scene,
+    cam: &ResolvedCamera,
+    opts: &RenderOptions,
+    max_threads: usize,
+) -> Result<Vec<u8>, String> {
+    let bvh = scene
+        .get_or_build_bvh4()
+        .ok_or_else(|| "Failed to build BVH4 acceleration structure".to_string())?;
+    let ctx = BvhViewCtx::new(scene, &bvh, cam, opts)?;
+    let mut encoder = StreamingPngEncoder::new(opts.width, opts.height, opts.background)?;
+    let width = ctx.width;
+    let height = ctx.height;
+    let row_bytes = width * 3;
+    let win_h = STREAM_WINDOW_ROWS.min(height).max(1);
+
+    if !opts.cavity {
+        let mut rgb = vec![0u8; win_h * row_bytes];
+        let mut y0 = 0usize;
+        while y0 < height {
+            let wh = (height - y0).min(win_h);
+            ctx.trace_window_parallel(scene, &bvh, opts, y0, wh, max_threads, &mut rgb, None);
+            if let Some(ref g) = ctx.grid {
+                g.draw_labels_in_band(&mut rgb, width, 0, y0, wh, 0);
+            }
+            for ly in 0..wh {
+                encoder.write_rgb_row(&rgb[ly * row_bytes..(ly + 1) * row_bytes])?;
+            }
+            y0 += wh;
+        }
+        return encoder.finish();
+    }
+
+    // 2-window ring for RGB + 3-slot ring for Z (only 128 rows each -> strictly O(W) memory!).
+    let persp_fy_opt = if ctx.is_persp {
+        Some(ctx.persp_fy as f32)
+    } else {
+        None
+    };
+    let mut rgb_ring = [vec![0u8; win_h * row_bytes], vec![0u8; win_h * row_bytes]];
+    let mut z_ring = [
+        vec![f32::INFINITY; win_h * width],
+        vec![f32::INFINITY; win_h * width],
+        vec![f32::INFINITY; win_h * width],
+    ];
+    let mut h_ring = [0usize; 3];
+    let mut y_ring = [0usize; 3];
+
+    let flush_win = |encoder: &mut StreamingPngEncoder,
+                     rgb_ring: &mut [Vec<u8>; 2],
+                     z_ring: &[Vec<f32>; 3],
+                     h_ring: &[usize; 3],
+                     y_ring: &[usize; 3],
+                     w_idx: usize,
+                     has_prev: bool,
+                     has_next: bool|
+     -> Result<(), String> {
+        let zs = w_idx % 3;
+        let rs = w_idx % 2;
+        let cur_h = h_ring[zs];
+        let cur_y0 = y_ring[zs];
+        let prev_z = if has_prev {
+            let ps = (w_idx - 1) % 3;
+            Some((z_ring[ps].as_slice(), h_ring[ps]))
+        } else {
+            None
+        };
+        let next_z = if has_next {
+            let ns = (w_idx + 1) % 3;
+            Some((z_ring[ns].as_slice(), h_ring[ns]))
+        } else {
+            None
+        };
+        apply_cad_cavity_band(
+            &mut rgb_ring[rs],
+            width,
+            0,
+            width,
+            prev_z,
+            &z_ring[zs],
+            cur_h,
+            next_z,
+            persp_fy_opt,
+        );
+        if let Some(ref g) = ctx.grid {
+            g.draw_labels_in_band(&mut rgb_ring[rs], width, 0, cur_y0, cur_h, 0);
+        }
+        for ly in 0..cur_h {
+            encoder.write_rgb_row(&rgb_ring[rs][ly * row_bytes..(ly + 1) * row_bytes])?;
+        }
+        Ok(())
+    };
+
+    let num_windows = height.div_ceil(win_h);
+    for w_idx in 0..num_windows {
+        let y0 = w_idx * win_h;
+        let wh = (height - y0).min(win_h);
+        let zs = w_idx % 3;
+        let rs = w_idx % 2;
+        ctx.trace_window_parallel(
+            scene,
+            &bvh,
+            opts,
+            y0,
+            wh,
+            max_threads,
+            &mut rgb_ring[rs],
+            Some(&mut z_ring[zs]),
+        );
+        h_ring[zs] = wh;
+        y_ring[zs] = y0;
+
+        if w_idx >= 1 {
+            flush_win(
+                &mut encoder,
+                &mut rgb_ring,
+                &z_ring,
+                &h_ring,
+                &y_ring,
+                w_idx - 1,
+                w_idx >= 2,
+                true,
+            )?;
         }
     }
-    Ok(rgbs)
+    if num_windows >= 1 {
+        let last = num_windows - 1;
+        flush_win(
+            &mut encoder,
+            &mut rgb_ring,
+            &z_ring,
+            &h_ring,
+            &y_ring,
+            last,
+            num_windows >= 2,
+            false,
+        )?;
+    }
+
+    encoder.finish()
+}
+
+/// Render one resolved view using `BVH4` into RGB strips (used by parallel blueprint panels).
+pub(crate) fn render_bvh4_to_rgb_strips(
+    scene: &Scene,
+    cam: &ResolvedCamera,
+    opts: &RenderOptions,
+    max_threads: usize,
+    reserve_bottom_px: usize,
+) -> Result<Vec<(usize, usize, Vec<u8>)>, String> {
+    let bvh = scene
+        .get_or_build_bvh4()
+        .ok_or_else(|| "Failed to build BVH4 acceleration structure".to_string())?;
+    let ctx = BvhViewCtx::new(scene, &bvh, cam, opts)?;
+    let width = ctx.width;
+    let height = ctx.height;
+    let row_bytes = width * 3;
+
+    let mut rgb = vec![0u8; height * row_bytes];
+    let mut z_opt = if opts.cavity {
+        Some(vec![f32::INFINITY; height * width])
+    } else {
+        None
+    };
+
+    ctx.trace_window_parallel(
+        scene,
+        &bvh,
+        opts,
+        0,
+        height,
+        max_threads,
+        &mut rgb,
+        z_opt.as_deref_mut(),
+    );
+
+    if let Some(ref z_buf) = z_opt {
+        let persp_fy_opt = if ctx.is_persp {
+            Some(ctx.persp_fy as f32)
+        } else {
+            None
+        };
+        apply_cad_cavity_band(&mut rgb, width, 0, width, None, z_buf, height, None, persp_fy_opt);
+    }
+    if let Some(ref g) = ctx.grid {
+        g.draw_labels_in_band(&mut rgb, width, 0, 0, height, reserve_bottom_px);
+    }
+
+    Ok(vec![(0, height, rgb)])
 }

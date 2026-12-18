@@ -117,10 +117,10 @@ fn is_spatially_coherent(vertices: &[[f32; 3]], indices: &[[u32; 3]], scene_aabb
         return true;
     }
     let samples = num_blocks.min(64);
-    let step = (num_blocks / samples).max(1);
     let mut good = 0usize;
     for s in 0..samples {
-        let start = (s * step) * MESHLET_SIZE;
+        let block = (s * num_blocks) / samples;
+        let start = block * MESHLET_SIZE;
         let end = (start + MESHLET_SIZE).min(indices.len());
         let mut aabb = Aabb::empty();
         for &[i0, i1, i2] in &indices[start..end] {
@@ -510,7 +510,9 @@ impl MeshletIndex {
             let cz = dx * fwx + dy * fwy + dz * fwz;
             let ez_c = ex * afx + ey * afy + ez * afz;
             let z_max = cz + ez_c;
-            if z_max < near {
+            // Conservative near-plane guard: accounts for f64 -> f32 rounding in vertex projection (R5).
+            let near_eps = z_max.abs() * 1e-6 + 1e-6;
+            if z_max + near_eps < near {
                 continue;
             }
             let z_min = cz - ez_c;
@@ -547,7 +549,9 @@ impl MeshletIndex {
     }
 
     /// Build a compact bitset (1 bit per `VERT_BLOCK_SIZE = 1024` vertices) marking which vertex
-    /// blocks are referenced by `surviving_meshlets`. Returns `None` if >= 75% of blocks are active.
+    /// blocks are referenced by `surviving_meshlets` in `O(M + B)` time using difference-array
+    /// prefix accumulation (eliminates worst-case `O(M * B)` marking on shuffled vertex IDs).
+    /// Returns `None` if >= 75% of blocks are active.
     pub fn active_vertex_block_mask(
         &self,
         surviving_meshlets: &[u32],
@@ -557,8 +561,7 @@ impl MeshletIndex {
         if num_blocks < 16 {
             return None;
         }
-        let words = num_blocks.div_ceil(64);
-        let mut bits = vec![0u64; words];
+        let mut diff = vec![0i32; num_blocks + 1];
         for &mi in surviving_meshlets {
             let m = &self.meshlets[mi as usize];
             if m.vert_min > m.vert_max {
@@ -566,12 +569,20 @@ impl MeshletIndex {
             }
             let b0 = (m.vert_min as usize) >> VERT_BLOCK_SHIFT;
             let b1 = ((m.vert_max as usize) >> VERT_BLOCK_SHIFT).min(num_blocks - 1);
-            // If a meshlet spans a huge scattered range, marking all blocks quickly saturates -> fast bail.
-            for b in b0..=b1 {
+            diff[b0] += 1;
+            diff[b1 + 1] -= 1;
+        }
+        let words = num_blocks.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let mut active_blocks = 0usize;
+        let mut running = 0i32;
+        for b in 0..num_blocks {
+            running += diff[b];
+            if running > 0 {
                 bits[b >> 6] |= 1u64 << (b & 63);
+                active_blocks += 1;
             }
         }
-        let active_blocks: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
         if active_blocks * 4 >= num_blocks * 3 {
             None
         } else {

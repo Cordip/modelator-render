@@ -1,14 +1,25 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 use crate::bvh::Bvh4;
 use crate::math::{Aabb, Affine3MF, Vec3};
 use crate::meshlet::MeshletIndex;
 
+/// Compact structural + content fingerprint detecting direct Rust mutations to public `Scene` fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneFingerprint {
+    v_len: usize,
+    t_len: usize,
+    p_len: usize,
+    aabb_bits: [u32; 6],
+    sample_hash: u64,
+}
+
 /// Lazily initialized, thread-safe acceleration structures cached on `Scene`.
+/// Automatically invalidates and rebuilds if public `Scene` geometry fields are mutated directly.
 #[derive(Default)]
 pub(crate) struct SceneAccel {
-    pub meshlets: OnceLock<Option<MeshletIndex>>,
-    pub bvh4: OnceLock<Option<Bvh4>>,
+    meshlets: RwLock<Option<(SceneFingerprint, Option<Arc<MeshletIndex>>)>>,
+    bvh4: RwLock<Option<(SceneFingerprint, Option<Arc<Bvh4>>)>>,
 }
 
 impl Clone for SceneAccel {
@@ -19,9 +30,11 @@ impl Clone for SceneAccel {
 
 impl std::fmt::Debug for SceneAccel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let m_ready = self.meshlets.read().map(|g| g.is_some()).unwrap_or(false);
+        let b_ready = self.bvh4.read().map(|g| g.is_some()).unwrap_or(false);
         f.debug_struct("SceneAccel")
-            .field("meshlets_ready", &self.meshlets.get().is_some())
-            .field("bvh4_ready", &self.bvh4.get().is_some())
+            .field("meshlets_ready", &m_ready)
+            .field("bvh4_ready", &b_ready)
             .finish()
     }
 }
@@ -333,7 +346,8 @@ impl Scene {
         }
     }
 
-    /// Cheap structural sanity check for Rust callers who might mutate public `Scene` fields.
+    /// Structural sanity check for Rust callers who might mutate public `Scene` fields.
+    /// Enforces ordered, non-overlapping, complete `PartSpan` partitioning and valid index bounds.
     pub fn validate_structure(&self) -> Result<(), String> {
         if self.indices.is_empty() || self.vertices.is_empty() || self.parts.is_empty() {
             return Err("Scene is empty".to_string());
@@ -341,7 +355,7 @@ impl Scene {
         if !self.aabb.is_valid() {
             return Err("Scene has invalid bounding box".to_string());
         }
-        let mut covered_tris = 0usize;
+        let mut prev_tri_end = 0usize;
         for (idx, p) in self.parts.iter().enumerate() {
             if p.tri_start > p.tri_end
                 || p.tri_end > self.indices.len()
@@ -350,12 +364,86 @@ impl Scene {
             {
                 return Err(format!("Scene part {idx} has out-of-range span"));
             }
-            covered_tris = covered_tris.saturating_add(p.tri_end - p.tri_start);
+            if p.tri_start != prev_tri_end {
+                return Err(format!(
+                    "Scene part {idx} has non-contiguous or overlapping triangle span [{}..{}) (expected start {prev_tri_end})",
+                    p.tri_start, p.tri_end
+                ));
+            }
+            prev_tri_end = p.tri_end;
         }
-        if covered_tris != self.indices.len() {
+        if prev_tri_end != self.indices.len() {
             return Err("Scene part spans do not cover all triangles".to_string());
         }
         Ok(())
+    }
+
+    /// Explicitly invalidate cached acceleration structures after direct Rust-side mutations.
+    pub fn invalidate_accel(&mut self) {
+        self.accel = SceneAccel::default();
+    }
+
+    /// Compute a fast O(1) structural + sampled content fingerprint so stale caches are caught
+    /// automatically even if public `vertices`/`indices`/`parts`/`aabb` fields were mutated directly.
+    fn accel_fingerprint(&self) -> SceneFingerprint {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01B3);
+        };
+        let v_len = self.vertices.len();
+        let t_len = self.indices.len();
+        let p_len = self.parts.len();
+        mix(&mut h, v_len as u64);
+        mix(&mut h, t_len as u64);
+        mix(&mut h, p_len as u64);
+        // Sample up to 32 evenly spaced vertices & triangles (plus first and last).
+        if v_len > 0 {
+            let n_s = v_len.min(32);
+            for s in 0..n_s {
+                let idx = if s + 1 == n_s {
+                    v_len - 1
+                } else {
+                    (s * v_len) / n_s
+                };
+                let v = self.vertices[idx];
+                mix(&mut h, v[0].to_bits() as u64);
+                mix(&mut h, v[1].to_bits() as u64);
+                mix(&mut h, v[2].to_bits() as u64);
+            }
+        }
+        if t_len > 0 {
+            let n_s = t_len.min(32);
+            for s in 0..n_s {
+                let idx = if s + 1 == n_s {
+                    t_len - 1
+                } else {
+                    (s * t_len) / n_s
+                };
+                let t = self.indices[idx];
+                mix(&mut h, ((t[0] as u64) << 32) | (t[1] as u64));
+                mix(&mut h, t[2] as u64);
+            }
+        }
+        for p in self.parts.iter().take(16) {
+            mix(&mut h, p.tri_start as u64);
+            mix(&mut h, p.tri_end as u64);
+            mix(&mut h, p.part_index as u64);
+        }
+        SceneFingerprint {
+            v_len,
+            t_len,
+            p_len,
+            aabb_bits: [
+                self.aabb.min.x.to_bits(),
+                self.aabb.min.y.to_bits(),
+                self.aabb.min.z.to_bits(),
+                self.aabb.max.x.to_bits(),
+                self.aabb.max.y.to_bits(),
+                self.aabb.max.z.to_bits(),
+            ],
+            sample_hash: h,
+        }
     }
 
     #[inline]
@@ -378,7 +466,9 @@ impl Scene {
         self.parts.len()
     }
 
-    /// Exact heap memory held by the compiled scene (bytes).
+    /// Exact retained heap memory held by the compiled scene and any cached acceleration structures (bytes).
+    /// Note: lazily initialized `meshlets` / `bvh4` may grow this value after read-only renders,
+    /// and cloning a `Scene` starts with empty acceleration caches.
     pub fn memory_bytes(&self) -> usize {
         let name_bytes: usize = self
             .parts
@@ -389,15 +479,17 @@ impl Scene {
         let meshlet_bytes = self
             .accel
             .meshlets
-            .get()
-            .and_then(|o| o.as_ref())
-            .map_or(0, |m| m.memory_bytes());
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|(_, opt)| opt.as_ref().map(|m| m.memory_bytes())))
+            .unwrap_or(0);
         let bvh_bytes = self
             .accel
             .bvh4
-            .get()
-            .and_then(|o| o.as_ref())
-            .map_or(0, |b| b.memory_bytes());
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|(_, opt)| opt.as_ref().map(|b| b.memory_bytes())))
+            .unwrap_or(0);
         self.vertices.capacity() * std::mem::size_of::<[f32; 3]>()
             + self.indices.capacity() * std::mem::size_of::<[u32; 3]>()
             + self.parts.capacity() * std::mem::size_of::<PartSpan>()
@@ -406,25 +498,41 @@ impl Scene {
             + bvh_bytes
     }
 
-    /// Lazily build and cache spatial meshlets (for scenes with >= `MESHLET_MIN_TRIS` triangles).
-    pub(crate) fn get_or_build_meshlets(&self) -> Option<&MeshletIndex> {
-        self.accel
-            .meshlets
-            .get_or_init(|| MeshletIndex::build(&self.vertices, &self.indices, &self.parts, &self.aabb))
-            .as_ref()
+    /// Lazily build and cache spatial meshlets (for scenes with >= `MESHLET_MIN_TRIS` triangles),
+    /// automatically rebuilding if `Scene` geometry was mutated.
+    pub(crate) fn get_or_build_meshlets(&self) -> Option<Arc<MeshletIndex>> {
+        let fp = self.accel_fingerprint();
+        if let Ok(guard) = self.accel.meshlets.read() {
+            if let Some((cached_fp, ref opt)) = *guard {
+                if cached_fp == fp {
+                    return opt.clone();
+                }
+            }
+        }
+        let built = MeshletIndex::build(&self.vertices, &self.indices, &self.parts, &self.aabb)
+            .map(Arc::new);
+        if let Ok(mut guard) = self.accel.meshlets.write() {
+            *guard = Some((fp, built.clone()));
+        }
+        built
     }
 
-    /// Lazily build and cache the pure-Rust 4-wide SIMD BVH4 acceleration structure.
-    pub(crate) fn get_or_build_bvh4(&self) -> Option<&Bvh4> {
-        self.accel
-            .bvh4
-            .get_or_init(|| Bvh4::build(self))
-            .as_ref()
-    }
-
-    #[inline]
-    pub(crate) fn has_bvh4_cached(&self) -> bool {
-        self.accel.bvh4.get().and_then(|o| o.as_ref()).is_some()
+    /// Lazily build and cache the pure-Rust 4-wide SIMD BVH4 acceleration structure,
+    /// automatically rebuilding if `Scene` geometry was mutated.
+    pub(crate) fn get_or_build_bvh4(&self) -> Option<Arc<Bvh4>> {
+        let fp = self.accel_fingerprint();
+        if let Ok(guard) = self.accel.bvh4.read() {
+            if let Some((cached_fp, ref opt)) = *guard {
+                if cached_fp == fp {
+                    return opt.clone();
+                }
+            }
+        }
+        let built = Bvh4::build(self).map(Arc::new);
+        if let Ok(mut guard) = self.accel.bvh4.write() {
+            *guard = Some((fp, built.clone()));
+        }
+        built
     }
 
     /// Detect potential Z-fighting: near-coplanar overlapping triangles from different parts

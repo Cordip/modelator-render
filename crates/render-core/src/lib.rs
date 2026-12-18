@@ -220,4 +220,261 @@ mod tests {
         let png_zoom = render_single_camera(&scene, &zoom_cam, &opts_zoom).unwrap();
         assert!(png_zoom.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
+
+    #[test]
+    fn simd_rast_primitives_handle_extremes_and_depth_tiebreak() {
+        use crate::simd_rast::{F32x4, I32x4};
+
+        // A1: IEEE `a < b ? a : b` and `a > b ? a : b` across NaN, +/-0.0, +/-inf.
+        let a_vals = [-0.0f32, 0.0, f32::NAN, f32::INFINITY];
+        let b_vals = [0.0f32, -0.0, 1.0, f32::NEG_INFINITY];
+        let va = F32x4::from_array(a_vals);
+        let vb = F32x4::from_array(b_vals);
+        let mn = va.min(vb).to_array();
+        let mx = va.max(vb).to_array();
+        for i in 0..4 {
+            let exp_min = if a_vals[i] < b_vals[i] { a_vals[i] } else { b_vals[i] };
+            let exp_max = if a_vals[i] > b_vals[i] { a_vals[i] } else { b_vals[i] };
+            assert_eq!(mn[i].to_bits(), exp_min.to_bits(), "min lane {i}");
+            assert_eq!(mx[i].to_bits(), exp_max.to_bits(), "max lane {i}");
+        }
+
+        // I32x4 extremes via all_nonneg3.
+        let ia = I32x4::from_array([i32::MIN, -1, 0, i32::MAX]);
+        let iz = I32x4::splat(0);
+        assert_eq!(I32x4::all_nonneg3(ia, iz, iz).movemask(), 0b1100);
+
+        // S2: depth_wins_u32 strictly breaks equal-Z ties by lower vis_id.
+        let new_z = F32x4::from_array([1.0, 2.0, 2.0, 2.0]);
+        let old_z = F32x4::from_array([2.0, 2.0, 2.0, 1.0]);
+        let old_vis = [10u32, 10, 5, 10];
+        let wins = F32x4::depth_wins_u32(new_z, old_z, 7, &old_vis);
+        // Lane 0: 1.0 < 2.0 -> win
+        // Lane 1: 2.0 == 2.0 && 7 < 10 -> win
+        // Lane 2: 2.0 == 2.0 && 7 < 5 (false) -> lose
+        // Lane 3: 2.0 > 1.0 -> lose
+        assert_eq!(wins.movemask(), 0b0011);
+    }
+
+    #[test]
+    fn tile_rast_r1_guard_band_nearly_horizontal_no_overflow() {
+        use crate::tile_rast::{TileStateRgss4, TriSetup};
+
+        let setup = TriSetup::build(
+            42,
+            -15_000.0,
+            -1_200.0,
+            1.0,
+            400.0,
+            2_000.0,
+            1.0,
+            15_000.0,
+            -1_200.0 + 1.0 / 64.0,
+            1.0,
+            800,
+            800,
+            true,
+            false,
+        )
+        .expect("Guard-band nearly-horizontal triangle must build");
+
+        // Verify band_x_span doesn't overflow i32 and covers the full [0, 799] viewport width!
+        let (x_lo, x_hi) = setup
+            .band_x_span(400, 415)
+            .expect("R1: band_x_span returned None due to i32 overflow!");
+        assert_eq!((x_lo, x_hi), (0, 799));
+
+        // Rasterize an interior 16x16 tile at (400, 400) — must be 100% covered (256 * 4 samples)!
+        let mut tile = TileStateRgss4::new();
+        tile.reset(16);
+        tile.rasterize_tri(&setup, 400, 400, 16, 16);
+        let covered: usize = tile
+            .vis
+            .iter()
+            .flat_map(|lane| lane.iter())
+            .filter(|&&v| v == 42)
+            .count();
+        assert_eq!(
+            covered,
+            256 * 4,
+            "R1: i32 overflow dropped samples in nearly-horizontal triangle!"
+        );
+    }
+
+    #[test]
+    fn tile_rast_r2_steep_depth_early_z_is_conservative() {
+        use crate::tile_rast::{TileStateRgss4, TriSetup};
+
+        // Steep triangle with Z ranging from 1.0 to 100.0 across a small screen footprint.
+        let steep = TriSetup::build(
+            1,
+            10.2,
+            10.2,
+            10.0,
+            26.8,
+            10.7,
+            100.0,
+            10.7,
+            26.8,
+            1.0,
+            64,
+            64,
+            true,
+            false,
+        )
+        .expect("Steep triangle setup");
+
+        let mut tile = TileStateRgss4::new();
+        tile.reset(16);
+        tile.rasterize_tri(&steep, 8, 8, 16, 16);
+
+        // Verify z_min never exceeds any actually rasterized sample depth.
+        for lane in &tile.z {
+            for &z in lane {
+                if z.is_finite() {
+                    assert!(
+                        steep.z_min <= z + 1e-4,
+                        "R2: z_min ({}) exceeded covered sample depth ({})",
+                        steep.z_min,
+                        z
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_rast_s3_guard_band_clip_reverse_shared_edge_is_watertight() {
+        use crate::tile_rast::guard_band_clip_2d;
+
+        let a = [-3.518_437_2e13_f32, -1.759_218_6e13_f32, 1.0_f32];
+        let b = [16.0_f32, 16.0_f32, 2.0_f32];
+        let c = [16.0_f32, 1.099_511_6e12_f32, 1.5_f32];
+        let d = [16.0_f32, -1.099_511_6e12_f32, 1.5_f32];
+
+        let (n1, tris1) = guard_band_clip_2d(a, b, c, 128, 128);
+        let (n2, tris2) = guard_band_clip_2d(b, a, d, 128, 128);
+        assert!(n1 >= 1 && n2 >= 1);
+
+        let verts1: Vec<[f32; 3]> = tris1[..n1]
+            .iter()
+            .flat_map(|&(p0, p1, p2)| [p0, p1, p2])
+            .collect();
+        let verts2: Vec<[f32; 3]> = tris2[..n2]
+            .iter()
+            .flat_map(|&(p0, p1, p2)| [p0, p1, p2])
+            .collect();
+
+        // Both clipped fan sets must share the exact same boundary intersection vertex bit-for-bit!
+        let mut shared_boundary_hits = 0usize;
+        for &v1 in &verts1 {
+            if (v1[0] - b[0]).abs() < 1e-6 && (v1[1] - b[1]).abs() < 1e-6 {
+                continue;
+            }
+            for &v2 in &verts2 {
+                if v1[0].to_bits() == v2[0].to_bits()
+                    && v1[1].to_bits() == v2[1].to_bits()
+                    && v1[2].to_bits() == v2[2].to_bits()
+                {
+                    shared_boundary_hits += 1;
+                }
+            }
+        }
+        assert!(
+            shared_boundary_hits >= 1,
+            "S3: Reverse shared edge clipped to non-identical boundary vertices!"
+        );
+    }
+
+    #[test]
+    fn scene_m1_mutation_invalidates_accel_and_m2_rejects_bad_part_spans() {
+        use crate::mesh::PartSpan;
+
+        // Build > 4096-tri scene so both meshlets and BVH4 are built.
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for i in 0..4200u32 {
+            let x = (i % 64) as f32;
+            let y = (i / 64) as f32;
+            let base = verts.len() as u32;
+            verts.push([x, y, 0.0]);
+            verts.push([x + 0.5, y, 0.0]);
+            verts.push([x, y + 0.5, 0.0]);
+            tris.push([base, base + 1, base + 2]);
+        }
+        let mut scene = Scene::from_owned_mesh(verts, tris, 0, Some("grid".into())).unwrap();
+
+        let m1 = scene.get_or_build_meshlets().expect("meshlets built");
+        let b1 = scene.get_or_build_bvh4().expect("bvh4 built");
+        assert_eq!(m1.meshlets.len(), scene.get_or_build_meshlets().unwrap().meshlets.len());
+        let ptr_m1 = std::sync::Arc::as_ptr(&m1);
+        let ptr_b1 = std::sync::Arc::as_ptr(&b1);
+
+        // M1: Direct Rust mutation without calling invalidate_accel() must STILL auto-invalidate!
+        scene.vertices[0] = [500.0, 500.0, 500.0];
+        let m2 = scene.get_or_build_meshlets().expect("meshlets rebuilt");
+        let b2 = scene.get_or_build_bvh4().expect("bvh4 rebuilt");
+        assert_ne!(ptr_m1, std::sync::Arc::as_ptr(&m2), "M1: meshlet cache stayed stale after vertex mutation");
+        assert_ne!(ptr_b1, std::sync::Arc::as_ptr(&b2), "M1: BVH4 cache stayed stale after vertex mutation");
+
+        // M2: Overlapping PartSpans must be rejected by validate_structure().
+        let (cv, ct) = make_unit_cube();
+        let mut bad_overlap = Scene::from_owned_mesh(cv.clone(), ct.clone(), 0, None).unwrap();
+        bad_overlap.parts = vec![
+            PartSpan { tri_start: 0, tri_end: 6, vert_start: 0, vert_end: 8, part_index: 0, name: None },
+            PartSpan { tri_start: 4, tri_end: 12, vert_start: 0, vert_end: 8, part_index: 1, name: None },
+        ];
+        assert!(bad_overlap.validate_structure().is_err(), "M2: overlapping PartSpans not rejected");
+
+        // M2: Gapped / uncovered PartSpans must also be rejected.
+        let mut bad_gap = Scene::from_owned_mesh(cv, ct, 0, None).unwrap();
+        bad_gap.parts = vec![
+            PartSpan { tri_start: 0, tri_end: 4, vert_start: 0, vert_end: 8, part_index: 0, name: None },
+            PartSpan { tri_start: 6, tri_end: 12, vert_start: 0, vert_end: 8, part_index: 1, name: None },
+        ];
+        assert!(bad_gap.validate_structure().is_err(), "M2: gapped PartSpans not rejected");
+    }
+
+    #[test]
+    fn raster_s2_multi_strip_equals_single_strip_on_coplanar_triangles() {
+        use crate::camera::CameraSpec;
+        use crate::rasterizer::verify_strip_count_determinism_test_hook;
+
+        // Build > 16,384 triangles across two coplanar overlapping parts at z = 0.
+        let mut scene = Scene::new();
+        let mut v0 = Vec::new();
+        let mut t0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut t1 = Vec::new();
+        for i in 0..9000u32 {
+            let gx = (i % 100) as f32;
+            let gy = (i / 100) as f32;
+            let b = v0.len() as u32;
+            v0.push([gx, 0.0, gy]);
+            v0.push([gx + 1.0, 0.0, gy]);
+            v0.push([gx + 1.0, 0.0, gy + 1.0]);
+            t0.push([b, b + 1, b + 2]);
+
+            v1.push([gx, 0.0, gy]);
+            v1.push([gx + 1.0, 0.0, gy]);
+            v1.push([gx + 1.0, 0.0, gy + 1.0]);
+            t1.push([b, b + 1, b + 2]);
+        }
+        scene.push_indexed_part(&v0, &t0, 0, Some("p0".into())).unwrap();
+        scene.push_indexed_part(&v1, &t1, 1, Some("p1".into())).unwrap();
+
+        let cam = CameraSpec::Preset {
+            name: "front".to_string(),
+            zoom: 1.0,
+        };
+        let opts = RenderOptions {
+            width: 128,
+            height: 128,
+            aa_mode: AaMode::Rgss4,
+            color_by_part: true,
+            cavity: false,
+            ..RenderOptions::default()
+        };
+        verify_strip_count_determinism_test_hook(&scene, &cam, &opts);
+    }
 }

@@ -1,9 +1,9 @@
 //! Fixed-point `26.6` watertight tile rasterizer with:
-//! - Guard-band 2D clipping (`±16384 px`) guaranteeing overflow-free exact integer edge math;
-//! - Visibility Buffer (`tile_vis: u32`) deferring `shade_triangle` to surviving visible pixels;
-//! - `4×4` Block Trivial Accept / Trivial Reject;
-//! - Tile & `4×4` Subtile Max-Z (Early-Z) rejection;
-//! - Dedicated Micro-triangle Fast Path (`<= 2×2` px);
+//! - Canonical guard-band 2D clipping (`±16384 px`) preserving exact shared-edge watertightness;
+//! - Visibility Buffer storing original triangle index `orig_tri_idx: u32` (`VIS_EMPTY = u32::MAX`);
+//! - Thread-count-independent deterministic equal-depth tie-breaking (`z < old || (z == old && id < old_id)`);
+//! - Mathematically conservative `4×4` Subtile & Tile Max-Z (Early-Z) on snapped depth domain;
+//! - `4×4` Block Trivial Accept / Trivial Reject & Micro-triangle Fast Path (`<= 2×2` px);
 //! - Portable 4-wide SIMD (`I32x4` / `F32x4`) single-pass RGSS-4 and 4-pixel-wide grid rasterization.
 
 use crate::simd_rast::{F32x4, I32x4};
@@ -12,6 +12,7 @@ pub const SUBPIXEL_BITS: i32 = 6;
 pub const SP: i64 = 1 << SUBPIXEL_BITS; // 64
 pub const SP_I32: i32 = 1 << SUBPIXEL_BITS; // 64
 pub const SP_F64: f64 = 64.0;
+pub const INV_SP_F64: f64 = 1.0 / 64.0;
 pub const GUARD_BAND_PX: f64 = 16_384.0;
 
 /// Visibility buffer sentinel indicating untouched background.
@@ -36,7 +37,7 @@ impl TriRef {
 
     #[inline(always)]
     pub fn original(idx: usize) -> Result<Self, String> {
-        if idx > Self::INDEX_MASK as usize {
+        if idx >= Self::INDEX_MASK as usize {
             return Err("Triangle index exceeds 31-bit compact reference limit".to_string());
         }
         Ok(Self(idx as u32))
@@ -44,7 +45,6 @@ impl TriRef {
 
     #[inline(always)]
     pub fn clipped(idx: usize) -> Result<Self, String> {
-        // Reserve `u32::MAX` (`CLIPPED_BIT | INDEX_MASK`) as `VIS_EMPTY`.
         if idx >= Self::INDEX_MASK as usize {
             return Err("Clipped triangle index exceeds 31-bit compact reference limit".to_string());
         }
@@ -82,6 +82,12 @@ fn fmax3(a: f32, b: f32, c: f32) -> f32 {
     fmax(fmax(a, b), c)
 }
 
+/// Scalar deterministic depth + triangle-rank tie-breaker (matches SIMD `F32x4::depth_wins_u32`).
+#[inline(always)]
+fn depth_wins_scalar(new_z: f32, old_z: f32, new_vis: u32, old_vis: u32) -> bool {
+    new_z < old_z || (new_z == old_z && new_vis < old_vis)
+}
+
 /// Check whether any screen-space vertex falls outside the guard band `[-GB, rw+GB] x [-GB, rh+GB]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -112,9 +118,48 @@ pub fn exceeds_guard_band(
         || y2 > hi_y
 }
 
+/// Canonical edge-plane intersection in `f64`: sorts endpoints deterministically and interpolates
+/// from the endpoint closer to `bound`, guaranteeing bitwise identical results for opposite-directed
+/// shared edges even across extreme dynamic ranges (e.g. `±2^70`, S3).
+#[inline(always)]
+fn canonical_clip_edge(a: [f64; 3], b: [f64; 3], axis: usize, bound: f64) -> [f64; 3] {
+    let swap = a[axis] > b[axis]
+        || (a[axis] == b[axis] && (a[1 - axis] > b[1 - axis] || (a[1 - axis] == b[1 - axis] && a[2] > b[2])));
+    let (lo, hi) = if swap { (b, a) } else { (a, b) };
+    let denom = hi[axis] - lo[axis];
+    if denom == 0.0 || !denom.is_finite() {
+        let mut mid = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
+        mid[axis] = bound;
+        return mid;
+    }
+    let d_lo = (bound - lo[axis]).abs();
+    let d_hi = (hi[axis] - bound).abs();
+    let mut inter = if d_lo <= d_hi {
+        let t = ((bound - lo[axis]) / denom).clamp(0.0, 1.0);
+        [
+            lo[0] + (hi[0] - lo[0]) * t,
+            lo[1] + (hi[1] - lo[1]) * t,
+            lo[2] + (hi[2] - lo[2]) * t,
+        ]
+    } else {
+        let t = ((hi[axis] - bound) / denom).clamp(0.0, 1.0);
+        [
+            hi[0] + (lo[0] - hi[0]) * t,
+            hi[1] + (lo[1] - hi[1]) * t,
+            hi[2] + (lo[2] - hi[2]) * t,
+        ]
+    };
+    inter[axis] = bound;
+    inter
+}
+
 /// Sutherland-Hodgman 2D clip of a projected screen-space triangle `(x, y, z)` against the guard
 /// band `[-GUARD_BAND_PX, rw + GUARD_BAND_PX] x [-GUARD_BAND_PX, rh + GUARD_BAND_PX]`.
-/// Returns `(tri_count, triangles)` where `tri_count <= 5` (a triangle clipped by 4 planes has <= 7 verts).
+/// Returns `(tri_count, triangles)` where `tri_count <= 5`.
 pub fn guard_band_clip_2d(
     v0: [f32; 3],
     v1: [f32; 3],
@@ -163,19 +208,7 @@ pub fn guard_band_clip_2d(
                 out += 1;
             }
             if a_in != b_in && out < 8 {
-                let denom = b[axis] - a[axis];
-                let t = if denom != 0.0 {
-                    ((bound - a[axis]) / denom).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let mut inter = [
-                    a[0] + (b[0] - a[0]) * t,
-                    a[1] + (b[1] - a[1]) * t,
-                    a[2] + (b[2] - a[2]) * t,
-                ];
-                inter[axis] = bound;
-                dst[out] = inter;
+                dst[out] = canonical_clip_edge(a, b, axis, bound);
                 out += 1;
             }
         }
@@ -206,6 +239,17 @@ pub fn quantize_coord(v: f32) -> i64 {
     (s + 0.5_f64.copysign(s)) as i64
 }
 
+/// Physical (unsnapped) signed 2x screen area in `f64` used for backface classification (`R3`)
+/// and rejecting genuinely edge-on zero-area triangles before snapping (`R4`).
+#[inline(always)]
+pub fn unsnapped_signed_area2(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f64 {
+    let dx1 = x1 as f64 - x0 as f64;
+    let dy1 = y1 as f64 - y0 as f64;
+    let dx2 = x2 as f64 - x0 as f64;
+    let dy2 = y2 as f64 - y0 as f64;
+    dy1 * dx2 - dx1 * dy2
+}
+
 /// Exact integer sample-grid bounding box in pixel/subpixel coordinates `[0..rw) x [0..rh)`
 /// from quantized `26.6` coordinates. Drops micro-triangles strictly between sample locations!
 #[inline(always)]
@@ -227,7 +271,7 @@ pub fn sample_grid_bbox_fixed(
     let max_iy = iy0.max(iy1).max(iy2);
 
     // RGSS-4 samples live in `[px*64 + 8 ..= px*64 + 56]`; standard grid centers at `px*64 + 32`.
-    // Arithmetic right shift `>> 6` is exact Euclidean floor division by 64 in 1 CPU cycle!
+    // Arithmetic right shift `>> 6` is exact Euclidean floor division by 64 in 1 CPU cycle.
     let (lo_add, hi_sub) = if is_rgss4 { (7i64, 8i64) } else { (31i64, 32i64) };
 
     let min_x = ((min_ix + lo_add) >> SUBPIXEL_BITS).max(0);
@@ -246,7 +290,8 @@ pub fn sample_grid_bbox_fixed(
 /// Compact 80-byte fixed-point `26.6` triangle setup for Visibility Buffer rasterization.
 #[derive(Clone, Copy)]
 pub struct TriSetup {
-    pub tref: TriRef,
+    /// Original `scene.indices` index (serves as both Visibility Buffer ID and stable depth-tie rank).
+    pub vis_id: u32,
     /// Exact edge values at pixel corner `(min_x * 64, min_y * 64)` INCLUDING top-left bias.
     e0: i64,
     e1: i64,
@@ -258,11 +303,11 @@ pub struct TriSetup {
     b1: i32,
     a2: i32,
     b2: i32,
-    /// Linear depth plane evaluated at `(min_x + 0.5, min_y + 0.5)`.
+    /// Linear depth plane computed over the EXACT snapped `26.6` triangle, evaluated at `(min_x + 0.5, min_y + 0.5)`.
     dz_dx: f32,
     dz_dy: f32,
     z_origin: f32,
-    /// Conservative lower bound on triangle depth for Early-Z / Tile Max-Z rejection.
+    /// Mathematically conservative lower bound on interpolated sample depth for Early-Z (`R2`).
     pub z_min: f32,
     pub min_x: i16,
     pub max_x: i16,
@@ -279,15 +324,15 @@ impl TriSetup {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn build(
-        tref: TriRef,
+        vis_id: u32,
         x0: f32,
         y0: f32,
         z0: f32,
-        mut x1: f32,
-        mut y1: f32,
+        x1: f32,
+        y1: f32,
         mut z1: f32,
-        mut x2: f32,
-        mut y2: f32,
+        x2: f32,
+        y2: f32,
         mut z2: f32,
         rw: i32,
         rh: i32,
@@ -307,6 +352,15 @@ impl TriSetup {
             return None;
         }
 
+        // Physical (unsnapped) facing & zero-area rejection BEFORE fixed-point snapping (R3, R4).
+        let area_phys = unsnapped_signed_area2(x0, y0, x1, y1, x2, y2);
+        if !area_phys.is_finite() || area_phys.abs() <= 1e-12 {
+            return None;
+        }
+        if backface_culling && area_phys < 0.0 {
+            return None;
+        }
+
         let ix0 = quantize_coord(x0);
         let iy0 = quantize_coord(y0);
         let mut ix1 = quantize_coord(x1);
@@ -319,17 +373,12 @@ impl TriSetup {
             return None;
         }
         if area_i < 0 {
-            if backface_culling {
-                return None;
-            }
-            std::mem::swap(&mut x1, &mut x2);
-            std::mem::swap(&mut y1, &mut y2);
+            // Independently normalize snapped winding for positive-interior integer coverage.
             std::mem::swap(&mut z1, &mut z2);
             std::mem::swap(&mut ix1, &mut ix2);
             std::mem::swap(&mut iy1, &mut iy2);
             area_i = -area_i;
         }
-        let _ = area_i;
 
         let (min_x, max_x, min_y, max_y) =
             sample_grid_bbox_fixed(ix0, iy0, ix1, iy1, ix2, iy2, rw, rh, is_rgss4)?;
@@ -353,45 +402,48 @@ impl TriSetup {
         let e1 = (a1 as i64) * (ox_i - ix2) + (b1 as i64) * (oy_i - iy2) + bias1;
         let e2 = (a2 as i64) * (ox_i - ix0) + (b2 as i64) * (oy_i - iy0) + bias2;
 
-        // Compute linear depth plane in `f64` from unquantized screen coords for crisp Z interpolation.
-        let x0d = x0 as f64;
-        let y0d = y0 as f64;
-        let dx1 = x1 as f64 - x0d;
-        let dy1 = y1 as f64 - y0d;
-        let dx2 = x2 as f64 - x0d;
-        let dy2 = y2 as f64 - y0d;
-        let area_f = dy1 * dx2 - dx1 * dy2;
-        let (dz_dx, dz_dy, z_origin) = if area_f.is_finite() && area_f.abs() > 1e-12 {
-            let dz1 = z1 as f64 - z0 as f64;
-            let dz2 = z2 as f64 - z0 as f64;
-            let inv_area = 1.0 / area_f;
-            let dzx = (dz2 * dy1 - dz1 * dy2) * inv_area;
-            let dzy = (dx2 * dz1 - dx1 * dz2) * inv_area;
-            let ox = min_x as f64 + 0.5;
-            let oy = min_y as f64 + 0.5;
-            let zo = z0 as f64 + dzx * (ox - x0d) + dzy * (oy - y0d);
-            (dzx as f32, dzy as f32, zo as f32)
-        } else {
-            // Ultra-sliver fallback: flat average depth.
-            (0.0, 0.0, (z0 + z1 + z2) * (1.0 / 3.0))
-        };
+        // Compute linear depth plane on the EXACT snapped `26.6` coordinates (R2):
+        // Since coverage is evaluated strictly inside the snapped triangle, interpolated Z is
+        // mathematically bounded by `[min(z0,z1,z2), max(z0,z1,z2)]` with zero extrapolation!
+        let sx0 = (ix0 as f64) * INV_SP_F64;
+        let sy0 = (iy0 as f64) * INV_SP_F64;
+        let dx1 = (ix1 - ix0) as f64 * INV_SP_F64;
+        let dy1 = (iy1 - iy0) as f64 * INV_SP_F64;
+        let dx2 = (ix2 - ix0) as f64 * INV_SP_F64;
+        let dy2 = (iy2 - iy0) as f64 * INV_SP_F64;
+        let area_snapped = (area_i as f64) * (INV_SP_F64 * INV_SP_F64);
 
+        let dz1 = z1 as f64 - z0 as f64;
+        let dz2 = z2 as f64 - z0 as f64;
+        let inv_area = 1.0 / area_snapped;
+        let dz_dx_d = (dz2 * dy1 - dz1 * dy2) * inv_area;
+        let dz_dy_d = (dx2 * dz1 - dx1 * dz2) * inv_area;
+        let ox = min_x as f64 + 0.5;
+        let oy = min_y as f64 + 0.5;
+        let z_origin_d = z0 as f64 + dz_dx_d * (ox - sx0) + dz_dy_d * (oy - sy0);
+
+        let dz_dx = dz_dx_d as f32;
+        let dz_dy = dz_dy_d as f32;
+        let z_origin = z_origin_d as f32;
         if !dz_dx.is_finite() || !dz_dy.is_finite() || !z_origin.is_finite() {
             return None;
         }
 
-        let z_lo = fmin3(z0, z1, z2);
-        let z_hi = fmax3(z0, z1, z2);
-        let z_min = z_lo - (z_hi - z_lo) * 1e-4 - z_lo.abs() * 1e-5 - 1e-7;
-
         let bw = max_x - min_x;
         let bh = max_y - min_y;
+
+        // Conservative ULP-aware lower bound accounting for repeated f32 additions across bbox (R2).
+        let z_lo = fmin3(z0, z1, z2);
+        let z_hi = fmax3(z0, z1, z2);
+        let z_mag = fmax(z_lo.abs(), z_hi.abs());
+        let step_drift = (dz_dx.abs() * ((bw + 2) as f32) + dz_dy.abs() * ((bh + 2) as f32)) * 1e-4;
+        let z_min = z_lo - (z_hi - z_lo) * 1e-4 - z_mag * 2e-5 - step_drift - 1e-6;
+
         let mut flags = 0u8;
         if bw <= 32 {
             flags |= FLAG_SMALL_SPAN;
         }
         if bw <= 1 && bh <= 1 {
-            // Check whether edge values across the entire 2x2 pixel box fit safely in `i32`.
             let max_span_sub = 2 * SP;
             let r0 = e0.abs() + (a0 as i64).abs() * max_span_sub + (b0 as i64).abs() * max_span_sub;
             let r1 = e1.abs() + (a1 as i64).abs() * max_span_sub + (b1 as i64).abs() * max_span_sub;
@@ -402,7 +454,7 @@ impl TriSetup {
         }
 
         Some(Self {
-            tref,
+            vis_id,
             e0,
             e1,
             e2,
@@ -430,6 +482,7 @@ impl TriSetup {
     }
 
     /// Compute conservative horizontal `[bx0, bx1]` span within band rows `[band_y0..=band_y1]`.
+    /// All horizontal clamping arithmetic stays in `i64` until intersected with `[min_x, max_x]` (R1).
     #[inline]
     pub fn band_x_span(&self, band_y0: i32, band_y1: i32) -> Option<(i32, i32)> {
         let min_y = self.min_y as i32;
@@ -439,14 +492,12 @@ impl TriSetup {
         if y0 > y1 {
             return None;
         }
-        let min_x = self.min_x as i32;
-        let max_x = self.max_x as i32;
+        let min_x = self.min_x as i64;
+        let max_x = self.max_x as i64;
         if (self.flags & FLAG_SMALL_SPAN) != 0 {
-            return Some((min_x, max_x));
+            return Some((min_x as i32, max_x as i32));
         }
 
-        // Exact subpixel Y interval covering all samples in rows `[y0..=y1]`:
-        // `[(y0 - min_y) * 64 ..= (y1 - min_y + 1) * 64]`
         let sy_lo = (y0 - min_y) as i64 * SP;
         let sy_hi = (y1 - min_y + 1) as i64 * SP;
 
@@ -459,25 +510,20 @@ impl TriSetup {
             (self.e2, self.a2 as i64, self.b2 as i64),
         ];
         for (e_c, a, b) in edges {
-            // Maximum of `e_c + b * sy` over `sy in [sy_lo, sy_hi]`:
             let r_max = e_c + b * (if b >= 0 { sy_hi } else { sy_lo });
             if a > 0 {
-                // Need `a * sx + r_max >= 0`, with pixel `x` reaching `sx = (x - min_x + 1) * 64`:
-                // `(x - min_x + 1) * (a * 64) >= -r_max`
                 if r_max < 0 {
                     let step = a * SP;
-                    let u = ((-r_max) / step) as i32 - 1;
-                    lo = lo.max(min_x + u);
+                    let u = ((-r_max) / step).saturating_sub(1);
+                    lo = lo.max(min_x.saturating_add(u));
                 }
             } else if a < 0 {
-                // Need `a * sx + r_max >= 0` with `sx >= (x - min_x) * 64`:
-                // `(x - min_x) * (-a * 64) <= r_max`
                 if r_max < 0 {
                     return None;
                 }
                 let step = (-a) * SP;
-                let u = (r_max / step) as i32 + 1;
-                hi = hi.min(min_x + u);
+                let u = (r_max / step).saturating_add(1);
+                hi = hi.min(min_x.saturating_add(u));
             } else if r_max < 0 {
                 return None;
             }
@@ -486,7 +532,7 @@ impl TriSetup {
         let lo_c = lo.max(min_x);
         let hi_c = hi.min(max_x);
         if lo_c <= hi_c {
-            Some((lo_c, hi_c))
+            Some((lo_c as i32, hi_c as i32))
         } else {
             None
         }
@@ -494,18 +540,13 @@ impl TriSetup {
 }
 
 /// 16-byte aligned stack tile buffer for single-pass SIMD RGSS-4 (`16×16` pixels × 4 samples).
-/// Total size: 4 KB Z + 4 KB Vis + 196 B Hi-Z = ~8.2 KB (fits cleanly in L1 cache!).
 #[repr(C, align(16))]
 pub struct TileStateRgss4 {
     pub z: [[f32; 4]; 256],
     pub vis: [[u32; 4]; 256],
-    /// Per `4×4`-pixel subtile maximum depth (`INFINITY` until all 64 samples in subtile are covered).
     subtile_zmax: [f32; 16],
-    /// 64-bit sample coverage bitmask per `4×4`-pixel subtile (16 pixels × 4 RGSS samples = 64 bits).
     subtile_cov: [u64; 16],
-    /// Tile-wide maximum depth (`INFINITY` until all 16 subtiles are fully covered).
     tile_zmax: f32,
-    /// 16-bit mask of fully covered subtiles.
     covered_subtiles: u16,
 }
 
@@ -576,8 +617,6 @@ impl TileStateRgss4 {
         }
     }
 
-    /// Rasterize one triangle across all 4 RGSS-4 samples simultaneously using 4-wide SIMD,
-    /// `4×4` Trivial Accept / Trivial Reject, Tile/Subtile Max-Z Early-Z, and Micro-triangle fast path.
     #[inline(always)]
     pub fn rasterize_tri(
         &mut self,
@@ -587,7 +626,6 @@ impl TileStateRgss4 {
         tile_w: i32,
         tile_h: i32,
     ) {
-        // 1. Tile-level Early-Z rejection (strict `>` preserves deterministic tie-breaking).
         if tri.z_min > self.tile_zmax {
             return;
         }
@@ -608,7 +646,7 @@ impl TileStateRgss4 {
             return;
         }
 
-        let vis_id = tri.tref.0;
+        let vis_id = tri.vis_id;
         let dz_off = F32x4::from_array([
             tri.dz_dx * RGSS4_DZ_X[0] + tri.dz_dy * RGSS4_DZ_Y[0],
             tri.dz_dx * RGSS4_DZ_X[1] + tri.dz_dy * RGSS4_DZ_Y[1],
@@ -617,7 +655,6 @@ impl TileStateRgss4 {
         ]);
         let dz_dx4 = F32x4::splat(tri.dz_dx);
 
-        // 2. Micro-triangle Fast Path (<= 2x2 px, fits in i32) — skips all 4x4 block overhead!
         if tri.is_micro() {
             let e0_off = I32x4::from_array([
                 tri.a0 * RGSS4_SUB_X[0] + tri.b0 * RGSS4_SUB_Y[0],
@@ -647,9 +684,15 @@ impl TileStateRgss4 {
 
             let du = x0 - min_x;
             let dv = y0 - min_y;
-            let mut er0 = tri.e0 as i32 + step_x0 * du + step_y0 * dv;
-            let mut er1 = tri.e1 as i32 + step_x1 * du + step_y1 * dv;
-            let mut er2 = tri.e2 as i32 + step_x2 * du + step_y2 * dv;
+            let mut er0 = (tri.e0 as i32)
+                .wrapping_add(step_x0.wrapping_mul(du))
+                .wrapping_add(step_y0.wrapping_mul(dv));
+            let mut er1 = (tri.e1 as i32)
+                .wrapping_add(step_x1.wrapping_mul(du))
+                .wrapping_add(step_y1.wrapping_mul(dv));
+            let mut er2 = (tri.e2 as i32)
+                .wrapping_add(step_x2.wrapping_mul(du))
+                .wrapping_add(step_y2.wrapping_mul(dv));
             let mut zr = tri.z_origin + tri.dz_dx * (du as f32) + tri.dz_dy * (dv as f32);
 
             let mut dirty_subtiles = 0u16;
@@ -672,7 +715,12 @@ impl TileStateRgss4 {
                             let idx = ly * 16 + lx;
                             let z4 = F32x4::splat(z).add(dz_off);
                             let old_z = F32x4::load_slice(&self.z[idx]);
-                            let pass = m_in.bitand(z4.cmplt(old_z));
+                            let pass = m_in.bitand(F32x4::depth_wins_u32(
+                                z4,
+                                old_z,
+                                vis_id,
+                                &self.vis[idx],
+                            ));
                             let bits = pass.movemask();
                             if bits != 0 {
                                 pass.select_f32(z4, old_z).store_slice(&mut self.z[idx]);
@@ -683,14 +731,14 @@ impl TileStateRgss4 {
                             }
                         }
                     }
-                    e0 += step_x0;
-                    e1 += step_x1;
-                    e2 += step_x2;
+                    e0 = e0.wrapping_add(step_x0);
+                    e1 = e1.wrapping_add(step_x1);
+                    e2 = e2.wrapping_add(step_x2);
                     z += tri.dz_dx;
                 }
-                er0 += step_y0;
-                er1 += step_y1;
-                er2 += step_y2;
+                er0 = er0.wrapping_add(step_y0);
+                er1 = er1.wrapping_add(step_y1);
+                er2 = er2.wrapping_add(step_y2);
                 zr += tri.dz_dy;
             }
             while dirty_subtiles != 0 {
@@ -703,7 +751,6 @@ impl TileStateRgss4 {
             return;
         }
 
-        // 3. General 4x4 Block Hierarchical Path (Early-Z -> Trivial Reject -> Trivial Accept -> SIMD Partial).
         let bx_start = ((x0 - tile_x0) >> 2) as usize;
         let bx_end = ((x1 - tile_x0) >> 2) as usize;
         let by_start = ((y0 - tile_y0) >> 2) as usize;
@@ -771,15 +818,17 @@ impl TileStateRgss4 {
                 let px1 = (tile_x0 + (bx as i32) * 4 + 3).min(x1);
                 let bw_f = (px1 - px0) as f32;
 
-                // Tighter per-block plane Early-Z bound (clamped below by `tri.z_min`).
+                // ULP-safe conservative block depth lower bound (R2).
                 let z_b0 = tri.z_origin
                     + tri.dz_dx * ((px0 - min_x) as f32)
                     + tri.dz_dy * ((py0 - min_y) as f32);
+                let block_span = (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
+                let block_err = z_b0.abs() * 2e-5 + block_span + 1e-6;
                 let block_z_min = z_b0
                     + fmin(0.0, tri.dz_dx * bw_f)
                     + fmin(0.0, tri.dz_dy * bh_f)
                     + z_rgss_min_off
-                    - 1e-5;
+                    - block_err;
                 if fmax(tri.z_min, block_z_min) > st_zmax {
                     continue;
                 }
@@ -787,7 +836,6 @@ impl TileStateRgss4 {
                 let sx_lo = (px0 - min_x) as i64 * SP + 8;
                 let sx_hi = (px1 - min_x) as i64 * SP + 56;
 
-                // Block Trivial Reject (max corner < 0 for any edge).
                 let e0_max = tri.e0
                     + a0_64 * (if a0_64 >= 0 { sx_hi } else { sx_lo })
                     + b0_64 * (if b0_64 >= 0 { sy_hi } else { sy_lo });
@@ -807,7 +855,6 @@ impl TileStateRgss4 {
                     continue;
                 }
 
-                // Block Trivial Accept (min corner >= 0 for all 3 edges -> skip ALL edge tests!).
                 let e0_min = tri.e0
                     + a0_64 * (if a0_64 >= 0 { sx_lo } else { sx_hi })
                     + b0_64 * (if b0_64 >= 0 { sy_lo } else { sy_hi });
@@ -833,7 +880,7 @@ impl TileStateRgss4 {
                             let lx = (px - tile_x0) as usize;
                             let idx = ly * 16 + lx;
                             let old_z = F32x4::load_slice(&self.z[idx]);
-                            let pass = z4.cmplt(old_z);
+                            let pass = F32x4::depth_wins_u32(z4, old_z, vis_id, &self.vis[idx]);
                             let bits = pass.movemask();
                             if bits != 0 {
                                 pass.select_f32(z4, old_z).store_slice(&mut self.z[idx]);
@@ -857,7 +904,6 @@ impl TileStateRgss4 {
                     continue;
                 }
 
-                // Partial 4x4 block: check if exact i32 SIMD is safe over the entire block!
                 let max_ab = (a0_64.abs() + b0_64.abs())
                     .max(a1_64.abs() + b1_64.abs())
                     .max(a2_64.abs() + b2_64.abs());
@@ -900,7 +946,12 @@ impl TileStateRgss4 {
                             if m_in.movemask() != 0 {
                                 let idx = ly * 16 + lx;
                                 let old_z = F32x4::load_slice(&self.z[idx]);
-                                let pass = m_in.bitand(z4.cmplt(old_z));
+                                let pass = m_in.bitand(F32x4::depth_wins_u32(
+                                    z4,
+                                    old_z,
+                                    vis_id,
+                                    &self.vis[idx],
+                                ));
                                 let bits = pass.movemask();
                                 if bits != 0 {
                                     pass.select_f32(z4, old_z).store_slice(&mut self.z[idx]);
@@ -921,7 +972,6 @@ impl TileStateRgss4 {
                         zr += tri.dz_dy;
                     }
                 } else {
-                    // Exact i64 fallback for astronomically huge triangles spanning > 8000 px.
                     let sx0_64 = a0_64 * SP;
                     let sy0_64 = b0_64 * SP;
                     let sx1_64 = a1_64 * SP;
@@ -948,7 +998,7 @@ impl TileStateRgss4 {
                                 let se2 = e2 + a2_64 * (RGSS4_SUB_X[s] as i64) + b2_64 * (RGSS4_SUB_Y[s] as i64);
                                 if (se0 | se1 | se2) >= 0 {
                                     let zs = z + tri.dz_dx * RGSS4_DZ_X[s] + tri.dz_dy * RGSS4_DZ_Y[s];
-                                    if zs < self.z[idx][s] {
+                                    if depth_wins_scalar(zs, self.z[idx][s], vis_id, self.vis[idx][s]) {
                                         self.z[idx][s] = zs;
                                         self.vis[idx][s] = vis_id;
                                         self.subtile_cov[st] |= 1u64 << (lp * 4 + s);
@@ -976,9 +1026,7 @@ impl TileStateRgss4 {
     }
 }
 
-/// 16-byte aligned stack tile buffer for grid modes:
-/// - `AaMode::None`: `TILE_DIM = 16`, `PIXELS = 256`, `SUBTILES = 16` (`4×4` blocks of `4×4` px).
-/// - `AaMode::Grid4x4`: `TILE_DIM = 32`, `PIXELS = 1024`, `SUBTILES = 64` (`8×8` blocks of `4×4` subpx).
+/// 16-byte aligned stack tile buffer for grid modes (`AaMode::None` 16×16, `AaMode::Grid4x4` 32×32).
 #[repr(C, align(16))]
 pub struct TileStateGrid<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize> {
     pub z: [f32; PIXELS],
@@ -1072,9 +1120,8 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
         }
 
         let blocks_x = TILE_DIM / 4;
-        let vis_id = tri.tref.0;
+        let vis_id = tri.vis_id;
 
-        // Micro-triangle Fast Path (<= 2x2 subpixels, fits in i32).
         if tri.is_micro() {
             let step_x0 = tri.a0 * SP_I32;
             let step_y0 = tri.b0 * SP_I32;
@@ -1085,9 +1132,18 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
 
             let du = x0 - min_x;
             let dv = y0 - min_y;
-            let mut er0 = tri.e0 as i32 + step_x0 * du + step_y0 * dv + (tri.a0 + tri.b0) * 32;
-            let mut er1 = tri.e1 as i32 + step_x1 * du + step_y1 * dv + (tri.a1 + tri.b1) * 32;
-            let mut er2 = tri.e2 as i32 + step_x2 * du + step_y2 * dv + (tri.a2 + tri.b2) * 32;
+            let mut er0 = (tri.e0 as i32)
+                .wrapping_add(step_x0.wrapping_mul(du))
+                .wrapping_add(step_y0.wrapping_mul(dv))
+                .wrapping_add((tri.a0 + tri.b0) * 32);
+            let mut er1 = (tri.e1 as i32)
+                .wrapping_add(step_x1.wrapping_mul(du))
+                .wrapping_add(step_y1.wrapping_mul(dv))
+                .wrapping_add((tri.a1 + tri.b1) * 32);
+            let mut er2 = (tri.e2 as i32)
+                .wrapping_add(step_x2.wrapping_mul(du))
+                .wrapping_add(step_y2.wrapping_mul(dv))
+                .wrapping_add((tri.a2 + tri.b2) * 32);
             let mut zr = tri.z_origin + tri.dz_dx * (du as f32) + tri.dz_dy * (dv as f32);
 
             for py in y0..=y1 {
@@ -1100,7 +1156,7 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                     let lx = (px - tile_x0) as usize;
                     if (e0 | e1 | e2) >= 0 {
                         let idx = ly * TILE_DIM + lx;
-                        if z < self.z[idx] {
+                        if depth_wins_scalar(z, self.z[idx], vis_id, self.vis[idx]) {
                             self.z[idx] = z;
                             self.vis[idx] = vis_id;
                             let st = (ly >> 2) * blocks_x + (lx >> 2);
@@ -1111,20 +1167,19 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             }
                         }
                     }
-                    e0 += step_x0;
-                    e1 += step_x1;
-                    e2 += step_x2;
+                    e0 = e0.wrapping_add(step_x0);
+                    e1 = e1.wrapping_add(step_x1);
+                    e2 = e2.wrapping_add(step_x2);
                     z += tri.dz_dx;
                 }
-                er0 += step_y0;
-                er1 += step_y1;
-                er2 += step_y2;
+                er0 = er0.wrapping_add(step_y0);
+                er1 = er1.wrapping_add(step_y1);
+                er2 = er2.wrapping_add(step_y2);
                 zr += tri.dz_dy;
             }
             return;
         }
 
-        // General 4x4 Block Hierarchical Path (4 horizontal pixels per SIMD step!).
         let bx_start = ((x0 - tile_x0) >> 2) as usize;
         let bx_end = ((x1 - tile_x0) >> 2) as usize;
         let by_start = ((y0 - tile_y0) >> 2) as usize;
@@ -1172,8 +1227,10 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let z_b0 = tri.z_origin
                     + tri.dz_dx * ((px0 - min_x) as f32)
                     + tri.dz_dy * ((py0 - min_y) as f32);
+                let block_span = (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
+                let block_err = z_b0.abs() * 2e-5 + block_span + 1e-6;
                 let block_z_min =
-                    z_b0 + fmin(0.0, tri.dz_dx * bw_f) + fmin(0.0, tri.dz_dy * bh_f) - 1e-5;
+                    z_b0 + fmin(0.0, tri.dz_dx * bw_f) + fmin(0.0, tri.dz_dy * bh_f) - block_err;
                 if fmax(tri.z_min, block_z_min) > st_zmax {
                     continue;
                 }
@@ -1181,7 +1238,6 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let sx_lo = (px0 - min_x) as i64 * SP + 32;
                 let sx_hi = (px1 - min_x) as i64 * SP + 32;
 
-                // Trivial Reject
                 let e0_max = tri.e0
                     + a0_64 * (if a0_64 >= 0 { sx_hi } else { sx_lo })
                     + b0_64 * (if b0_64 >= 0 { sy_hi } else { sy_lo });
@@ -1214,7 +1270,6 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let full_x = px0 == block_x0 && px1 == block_x0 + 3;
                 let mut wrote = false;
 
-                // Trivial Accept
                 if e0_min >= 0 && e1_min >= 0 && e2_min >= 0 {
                     let mut zr = z_b0;
                     if full_x {
@@ -1224,13 +1279,12 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             let row = ly * TILE_DIM + lx_base;
                             let z4 = F32x4::splat(zr).add(dz_lane);
                             let z_arr: &mut [f32; 4] = (&mut self.z[row..row + 4]).try_into().unwrap();
+                            let v_arr: &mut [u32; 4] = (&mut self.vis[row..row + 4]).try_into().unwrap();
                             let old_z = F32x4::load_slice(z_arr);
-                            let pass = z4.cmplt(old_z);
+                            let pass = F32x4::depth_wins_u32(z4, old_z, vis_id, v_arr);
                             let bits = pass.movemask();
                             if bits != 0 {
                                 pass.select_f32(z4, old_z).store_slice(z_arr);
-                                let v_arr: &mut [u32; 4] =
-                                    (&mut self.vis[row..row + 4]).try_into().unwrap();
                                 pass.store_u32_splat(vis_id, v_arr);
                                 self.subtile_cov[st] |= (bits as u16) << ((ly & 3) * 4);
                                 wrote = true;
@@ -1247,7 +1301,7 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             for px in px0..=px1 {
                                 let lx = (px - tile_x0) as usize;
                                 let idx = ly * TILE_DIM + lx;
-                                if z < self.z[idx] {
+                                if depth_wins_scalar(z, self.z[idx], vis_id, self.vis[idx]) {
                                     self.z[idx] = z;
                                     self.vis[idx] = vis_id;
                                     let lp = (ly & 3) * 4 + (lx & 3);
@@ -1265,7 +1319,6 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                     continue;
                 }
 
-                // Partial 4x4 block
                 let er0_64 = tri.e0 + a0_64 * sx_lo + b0_64 * sy_lo;
                 let er1_64 = tri.e1 + a1_64 * sx_lo + b1_64 * sy_lo;
                 let er2_64 = tri.e2 + a2_64 * sx_lo + b2_64 * sy_lo;
@@ -1298,13 +1351,12 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             let row = ly * TILE_DIM + lx_base;
                             let z4 = F32x4::splat(zr).add(dz_lane);
                             let z_arr: &mut [f32; 4] = (&mut self.z[row..row + 4]).try_into().unwrap();
+                            let v_arr: &mut [u32; 4] = (&mut self.vis[row..row + 4]).try_into().unwrap();
                             let old_z = F32x4::load_slice(z_arr);
-                            let pass = m_in.bitand(z4.cmplt(old_z));
+                            let pass = m_in.bitand(F32x4::depth_wins_u32(z4, old_z, vis_id, v_arr));
                             let bits = pass.movemask();
                             if bits != 0 {
                                 pass.select_f32(z4, old_z).store_slice(z_arr);
-                                let v_arr: &mut [u32; 4] =
-                                    (&mut self.vis[row..row + 4]).try_into().unwrap();
                                 pass.store_u32_splat(vis_id, v_arr);
                                 self.subtile_cov[st] |= (bits as u16) << ((ly & 3) * 4);
                                 wrote = true;
@@ -1336,7 +1388,7 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             if (e0 | e1 | e2) >= 0 {
                                 let lx = (px - tile_x0) as usize;
                                 let idx = ly * TILE_DIM + lx;
-                                if z < self.z[idx] {
+                                if depth_wins_scalar(z, self.z[idx], vis_id, self.vis[idx]) {
                                     self.z[idx] = z;
                                     self.vis[idx] = vis_id;
                                     let lp = (ly & 3) * 4 + (lx & 3);

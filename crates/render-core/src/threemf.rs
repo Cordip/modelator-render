@@ -494,7 +494,7 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
     let mut total_name_bytes = 0usize;
 
     for item in &build_items {
-        let summary = validate_object_graph(item.object_id, &objects, &mut visit_state, limits)?;
+        let summary = validate_object_graph(item.object_id, &objects, &mut visit_state, limits, 0)?;
         if summary.max_height > limits.max_component_depth {
             return Err(format!(
                 "3MF component nesting exceeds maximum depth ({})",
@@ -931,13 +931,28 @@ fn validate_object_graph(
     objects: &HashMap<u32, ObjectDef>,
     state: &mut HashMap<u32, VisitState>,
     limits: ParseLimits,
+    depth: usize,
 ) -> Result<GraphSummary, String> {
+    if depth > limits.max_component_depth {
+        return Err(format!(
+            "3MF component nesting exceeds maximum depth ({})",
+            limits.max_component_depth
+        ));
+    }
     if let Some(&st) = state.get(&id) {
         return match st {
             VisitState::Visiting => Err(format!(
                 "Cyclic 3MF component reference involving object '{id}'"
             )),
-            VisitState::Done(summary) => Ok(summary),
+            VisitState::Done(summary) => {
+                if depth.saturating_add(summary.max_height) > limits.max_component_depth {
+                    return Err(format!(
+                        "3MF component nesting exceeds maximum depth ({})",
+                        limits.max_component_depth
+                    ));
+                }
+                Ok(summary)
+            }
         };
     }
 
@@ -966,7 +981,7 @@ fn validate_object_graph(
     };
 
     for &(child_id, _) in &obj.components {
-        let child = validate_object_graph(child_id, objects, state, limits)?;
+        let child = validate_object_graph(child_id, objects, state, limits, depth + 1)?;
         let child_height = child
             .max_height
             .checked_add(1)

@@ -1296,3 +1296,216 @@ def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
         scene.render_views(["front"], backend="vulkan")
 
 
+def test_regression_r1_r3_r4_s3_rasterizer_geometry_edge_cases() -> None:
+    """Astra 6.3 regression tests for R1 (band_x_span i32 overflow), R3 (physical backface culling),
+    R4 (edge-on 3D triangle phantom occlusion), and S3 (watertight guard-band reverse shared edge)."""
+    # R1: Wide nearly-horizontal triangle spanning +/-15000 screen pixels in 800x800 ortho view.
+    verts_r1 = [
+        [-15000.0, 0.0, -1200.0],
+        [400.0, 0.0, 2000.0],
+        [15000.0, 0.0, -1200.0 + 1.0 / 64.0],
+    ]
+    sc_r1 = Scene.from_mesh(verts_r1, [[0, 1, 2]])
+    cam_r1 = Camera.look_at((400.0, -500.0, 400.0), (400.0, 0.0, 400.0), projection="orthographic", ortho_half_extent=400.0)
+    png_r1 = sc_r1.render_camera(cam_r1, width=800, height=800, ssaa=1, cavity=False, backend="raster")
+    w, h, rgb = decode_png_rgb(png_r1)
+    # Center 200x200 box around (400, 400) is deep inside the triangle -> must be 100% solid!
+    solid_center = sum(
+        1
+        for y in range(300, 500)
+        for x in range(300, 500)
+        if get_pixel(rgb, w, x, y) != DEFAULT_BG
+    )
+    assert solid_center == 200 * 200, f"R1: dropped {40000 - solid_center} pixels in guard-band triangle"
+
+    # R4: Edge-on 3D triangle (zero physical area in front view) in front of a visible quad must NOT
+    # cast phantom occlusion in either raster or bvh4!
+    sc_r4 = Scene.from_parts(
+        [
+            {
+                "id": "backdrop",
+                "vertices": [[-10.0, 10.0, -10.0], [10.0, 10.0, -10.0], [10.0, 10.0, 10.0], [-10.0, 10.0, 10.0]],
+                "triangles": [[0, 1, 2], [0, 2, 3]],
+            },
+            {
+                "id": "edge_on_blade",
+                "vertices": [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [0.0, 5.0, 0.0]],
+                "triangles": [[0, 1, 2]],
+            },
+        ]
+    )
+    for backend in ("raster", "bvh4"):
+        png_r4 = sc_r4.render_views(
+            ["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend
+        )["front"]
+        w4, h4, rgb4 = decode_png_rgb(png_r4)
+        # No terracotta (part 1: R > B + 20) phantom occlusion pixels allowed!
+        terracotta = sum(
+            1
+            for y in range(h4)
+            for x in range(w4)
+            if get_pixel(rgb4, w4, x, y)[0] > get_pixel(rgb4, w4, x, y)[2] + 20
+        )
+        assert terracotta == 0, f"R4 ({backend}): edge-on triangle produced {terracotta} phantom pixels"
+
+    # R3: Back-facing triangle culled consistently on physical orientation (zero visible pixels).
+    sc_r3 = Scene.from_mesh(
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0], [10.0, 0.0, 0.0]],  # CW in front view -> faces +Y (away)
+        [[0, 1, 2]],
+    )
+    for backend in ("raster", "bvh4"):
+        png_r3 = sc_r3.render_views(
+            ["front"], width=64, height=64, ssaa=2, backface_culling=True, cavity=False, backend=backend
+        )["front"]
+        _, _, rgb3 = decode_png_rgb(png_r3)
+        assert count_non_bg(rgb3) == 0, f"R3 ({backend}): backfacing triangle leaked through culling"
+
+    # S3: Two large coplanar triangles sharing a reverse edge extending deep outside the guard band.
+    big = 1.0e8
+    sc_s3 = Scene.from_mesh(
+        [
+            [-big, 0.0, -big * 0.5],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, big],
+            [0.0, 0.0, -big],
+        ],
+        [[0, 1, 2], [1, 0, 3]],  # reverse shared edge (0,1) vs (1,0)
+    )
+    cam_s3 = Camera.look_at((-20.0, -100.0, -10.0), (-20.0, 0.0, -10.0), projection="orthographic", ortho_half_extent=10.0)
+    png_s3 = sc_s3.render_camera(cam_s3, width=128, height=128, ssaa=1, cavity=False, backend="raster")
+    ws, hs, rgbs = decode_png_rgb(png_s3)
+    assert count_non_bg(rgbs) == ws * hs, "S3: guard-band clip cracked reverse shared edge!"
+
+
+def test_regression_b1_b2_b3_b4_b5_b6_bvh4_precision_and_stability() -> None:
+    """Astra 6.3 regression tests for BVH4:
+    B1 (parallel ray upper/lower slab), B2 (high-offset 2^24 coordinates),
+    B3 (micro 1e-7 & macro 1e11 scale), B4 (zero silhouette bloat on huge close-up triangle),
+    B5 (deep overlapping geometry stack spill), B6 (deterministic auto backend independent of cache)."""
+    # B1: 101x101 front orthographic box (parallel rays on exact slab faces) matches raster silhouette.
+    box = Scene.from_mesh(*mr.models.make_box(0.0, 10.0, 0.0, 10.0, 0.0, 10.0))
+    r_b1 = box.render_views(["front"], width=101, height=101, ssaa=1, cavity=False, backend="raster")["front"]
+    b_b1 = box.render_views(["front"], width=101, height=101, ssaa=1, cavity=False, backend="bvh4")["front"]
+    _, _, r_rgb = decode_png_rgb(r_b1)
+    _, _, b_rgb = decode_png_rgb(b_b1)
+    assert abs(count_non_bg(r_rgb) - count_non_bg(b_rgb)) <= 400
+    assert count_non_bg(b_rgb) > 4000, "B1: BVH4 parallel-ray slab dropped box interior!"
+
+    # B2: High-offset translated box at X = 2^24 + [0..2].
+    off = float(1 << 24)
+    sc_b2 = Scene.from_mesh(*mr.models.make_box(off, off + 2.0, 0.0, 2.0, 0.0, 2.0))
+    for backend in ("raster", "bvh4"):
+        p_b2 = sc_b2.render_views(["iso"], width=96, height=96, ssaa=2, cavity=False, backend=backend)["iso"]
+        _, _, rgb2 = decode_png_rgb(p_b2)
+        assert count_non_bg(rgb2) > 1500, f"B2 ({backend}): high-offset 2^24 box vanished!"
+
+    # B3: Micro (1e-7) and Macro (1e11) scale boxes in both raster and bvh4.
+    for scale in (1e-7, 1e11):
+        sc_scale = Scene.from_mesh(*mr.models.make_box(0.0, scale, 0.0, scale, 0.0, scale))
+        for backend in ("raster", "bvh4"):
+            p_sc = sc_scale.render_views(["iso"], width=96, height=96, ssaa=2, cavity=False, backend=backend)["iso"]
+            _, _, rgb_sc = decode_png_rgb(p_sc)
+            assert count_non_bg(rgb_sc) > 1500, f"B3 ({backend}, scale={scale}): box vanished!"
+
+    # B4: Close-up on a huge 1e7 triangle filling only the right half (x >= 0) -> ZERO exterior bloat!
+    big = 1.0e7
+    sc_b4 = Scene.from_mesh([[0.0, 0.0, -big], [big, 0.0, -big], [0.0, 0.0, big]], [[0, 1, 2]])
+    cam_b4 = Camera.look_at((0.0, -50.0, 0.0), (0.0, 0.0, 0.0), projection="orthographic", ortho_half_extent=10.0)
+    r_b4 = sc_b4.render_camera(cam_b4, width=100, height=100, ssaa=1, cavity=False, backend="raster")
+    b_b4 = sc_b4.render_camera(cam_b4, width=100, height=100, ssaa=1, cavity=False, backend="bvh4")
+    _, _, rgb_r4 = decode_png_rgb(r_b4)
+    _, _, rgb_b4 = decode_png_rgb(b_b4)
+    # Left half (x < 48) is strictly outside the triangle -> MUST have ZERO hit pixels!
+    leaked_left = sum(
+        1 for y in range(100) for x in range(48) if get_pixel(rgb_b4, 100, x, y) != DEFAULT_BG
+    )
+    assert leaked_left == 0, f"B4: BVH4 silhouette bloated {leaked_left} px into empty left half!"
+    assert abs(count_non_bg(rgb_r4) - count_non_bg(rgb_b4)) <= 100
+
+    # B5: 100 stacked/overlapping layers with identical XY bounds (exercises BVH deep split & spill stack).
+    verts_b5 = []
+    tris_b5 = []
+    for k in range(100):
+        y = float(k) * 0.01
+        base = len(verts_b5)
+        verts_b5.extend([[-10.0, y, -10.0], [10.0, y, -10.0], [10.0, y, 10.0], [-10.0, y, 10.0]])
+        tris_b5.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
+    sc_b5 = Scene.from_mesh(verts_b5, tris_b5)
+    p_b5 = sc_b5.render_views(["front"], width=64, height=64, ssaa=1, cavity=False, backend="bvh4")["front"]
+    _, _, rgb5 = decode_png_rgb(p_b5)
+    assert count_non_bg(rgb5) > 1000
+
+    # B6: backend="auto" must produce bitwise identical PNGs before and after warming backend="bvh4".
+    auto_before = box.render_views(["iso"], width=96, height=96, ssaa=2, backend="auto")["iso"]
+    _ = box.render_views(["iso"], width=96, height=96, ssaa=2, backend="bvh4")["iso"]
+    auto_after = box.render_views(["iso"], width=96, height=96, ssaa=2, backend="auto")["iso"]
+    assert auto_before == auto_after, "B6: backend='auto' changed output after BVH4 cache warmup!"
+
+
+def test_regression_m4_deep_component_chain_and_a7_bytes_like() -> None:
+    """Astra 6.3 regression tests for M4 (deep 3MF component chain > 32 rejected before recursing)
+    and A7 (from_3mf_bytes / render_3mf_bytes accept bytearray and memoryview directly)."""
+    # M4: Build a 60-level nested <component> chain in 3MF (> max_component_depth=32).
+    objs = [f'<object id="1" type="model">{box_xml_body(0, 5, 0, 5, 0, 5)}</object>']
+    for i in range(2, 62):
+        objs.append(
+            f'<object id="{i}" type="model"><components><component objectid="{i - 1}"/></components></object>'
+        )
+    deep_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f"<resources>{''.join(objs)}</resources>"
+        '<build><item objectid="61"/></build></model>'
+    )
+    deep_3mf = build_zip_3mf({"3D/3dmodel.model": deep_xml})
+    with pytest.raises(ValueError, match="depth"):
+        Scene.from_3mf_bytes(deep_3mf)
+
+    # A7: Valid 3MF bytes passed as bytearray and memoryview work directly!
+    valid_3mf = Scene.from_mesh(*mr.models.make_box(0, 10, 0, 10, 0, 10)).to_3mf_bytes()
+    sc_bytes = Scene.from_3mf_bytes(valid_3mf)
+    sc_ba = Scene.from_3mf_bytes(bytearray(valid_3mf))
+    sc_mv = Scene.from_3mf_bytes(memoryview(valid_3mf))
+    assert sc_ba.triangle_count == sc_bytes.triangle_count == sc_mv.triangle_count
+
+    png_bytes = mr.render_3mf_bytes(valid_3mf, views=["iso"], width=64, height=64)["iso"]
+    png_ba = mr.render_3mf_bytes(bytearray(valid_3mf), views=["iso"], width=64, height=64)["iso"]
+    png_mv = mr.render_3mf_bytes(memoryview(valid_3mf), views=["iso"], width=64, height=64)["iso"]
+    assert png_bytes == png_ba == png_mv
+
+
+def test_regression_s2_coplanar_equal_z_determinism() -> None:
+    """Astra 6.3 S2: >16384 coplanar equal-Z triangles across two parts must render deterministically
+    with part 0 (lower triangle index) winning consistently in both raster and bvh4."""
+    v0: list[list[float]] = []
+    t0: list[list[int]] = []
+    v1: list[list[float]] = []
+    t1: list[list[int]] = []
+    for i in range(8500):
+        gx = float(i % 100)
+        gz = float(i // 100)
+        b = len(v0)
+        v0.extend([[gx, 0.0, gz], [gx + 1.0, 0.0, gz], [gx + 1.0, 0.0, gz + 1.0]])
+        t0.append([b, b + 1, b + 2])
+        v1.extend([[gx, 0.0, gz], [gx + 1.0, 0.0, gz], [gx + 1.0, 0.0, gz + 1.0]])
+        t1.append([b, b + 1, b + 2])
+
+    sc = Scene.from_parts(
+        [
+            {"id": "part0", "vertices": v0, "triangles": t0},
+            {"id": "part1", "vertices": v1, "triangles": t1},
+        ]
+    )
+    assert sc.triangle_count == 17000
+    for backend in ("raster", "bvh4"):
+        p1 = sc.render_views(["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend)["front"]
+        p2 = sc.render_views(["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend)["front"]
+        assert p1 == p2, f"S2 ({backend}): non-deterministic output on coplanar triangles!"
+        w, h, rgb = decode_png_rgb(p1)
+        # Part 0 is steel-blue (B > R), Part 1 is terracotta (R > B + 20) -> Part 0 must win EVERY pixel!
+        terracotta = sum(
+            1 for y in range(h) for x in range(w) if get_pixel(rgb, w, x, y)[0] > get_pixel(rgb, w, x, y)[2] + 20
+        )
+        assert terracotta == 0, f"S2 ({backend}): higher-index part 1 beat lower-index part 0 on {terracotta} px!"
+
+
