@@ -402,10 +402,26 @@ impl F32x4 {
         {
             Self {
                 v: [
-                    if self.v[0] < rhs.v[0] { self.v[0] } else { rhs.v[0] },
-                    if self.v[1] < rhs.v[1] { self.v[1] } else { rhs.v[1] },
-                    if self.v[2] < rhs.v[2] { self.v[2] } else { rhs.v[2] },
-                    if self.v[3] < rhs.v[3] { self.v[3] } else { rhs.v[3] },
+                    if self.v[0] < rhs.v[0] {
+                        self.v[0]
+                    } else {
+                        rhs.v[0]
+                    },
+                    if self.v[1] < rhs.v[1] {
+                        self.v[1]
+                    } else {
+                        rhs.v[1]
+                    },
+                    if self.v[2] < rhs.v[2] {
+                        self.v[2]
+                    } else {
+                        rhs.v[2]
+                    },
+                    if self.v[3] < rhs.v[3] {
+                        self.v[3]
+                    } else {
+                        rhs.v[3]
+                    },
                 ],
             }
         }
@@ -434,10 +450,26 @@ impl F32x4 {
         {
             Self {
                 v: [
-                    if self.v[0] > rhs.v[0] { self.v[0] } else { rhs.v[0] },
-                    if self.v[1] > rhs.v[1] { self.v[1] } else { rhs.v[1] },
-                    if self.v[2] > rhs.v[2] { self.v[2] } else { rhs.v[2] },
-                    if self.v[3] > rhs.v[3] { self.v[3] } else { rhs.v[3] },
+                    if self.v[0] > rhs.v[0] {
+                        self.v[0]
+                    } else {
+                        rhs.v[0]
+                    },
+                    if self.v[1] > rhs.v[1] {
+                        self.v[1]
+                    } else {
+                        rhs.v[1]
+                    },
+                    if self.v[2] > rhs.v[2] {
+                        self.v[2]
+                    } else {
+                        rhs.v[2]
+                    },
+                    if self.v[3] > rhs.v[3] {
+                        self.v[3]
+                    } else {
+                        rhs.v[3]
+                    },
                 ],
             }
         }
@@ -448,7 +480,11 @@ impl F32x4 {
         let a = self.to_array();
         let m0 = if a[0] > a[1] { a[0] } else { a[1] };
         let m1 = if a[2] > a[3] { a[2] } else { a[3] };
-        if m0 > m1 { m0 } else { m1 }
+        if m0 > m1 {
+            m0
+        } else {
+            m1
+        }
     }
 
     #[inline(always)]
@@ -664,10 +700,7 @@ impl Mask4 {
         unsafe {
             let mut arr = [0u32; 4];
             vst1q_u32(arr.as_mut_ptr(), self.v);
-            (arr[0] >> 31)
-                | ((arr[1] >> 31) << 1)
-                | ((arr[2] >> 31) << 2)
-                | ((arr[3] >> 31) << 3)
+            (arr[0] >> 31) | ((arr[1] >> 31) << 1) | ((arr[2] >> 31) << 2) | ((arr[3] >> 31) << 3)
         }
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "sse2"),
@@ -686,7 +719,10 @@ impl Mask4 {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         unsafe {
             F32x4 {
-                v: _mm_or_ps(_mm_and_ps(self.v, on_true.v), _mm_andnot_ps(self.v, on_false.v)),
+                v: _mm_or_ps(
+                    _mm_and_ps(self.v, on_true.v),
+                    _mm_andnot_ps(self.v, on_false.v),
+                ),
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -702,10 +738,26 @@ impl Mask4 {
         {
             F32x4 {
                 v: [
-                    if self.v[0] != 0 { on_true.v[0] } else { on_false.v[0] },
-                    if self.v[1] != 0 { on_true.v[1] } else { on_false.v[1] },
-                    if self.v[2] != 0 { on_true.v[2] } else { on_false.v[2] },
-                    if self.v[3] != 0 { on_true.v[3] } else { on_false.v[3] },
+                    if self.v[0] != 0 {
+                        on_true.v[0]
+                    } else {
+                        on_false.v[0]
+                    },
+                    if self.v[1] != 0 {
+                        on_true.v[1]
+                    } else {
+                        on_false.v[1]
+                    },
+                    if self.v[2] != 0 {
+                        on_true.v[2]
+                    } else {
+                        on_false.v[2]
+                    },
+                    if self.v[3] != 0 {
+                        on_true.v[3]
+                    } else {
+                        on_false.v[3]
+                    },
                 ],
             }
         }

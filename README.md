@@ -1,6 +1,28 @@
-# modelator-render
+<h1 align="center">modelator-render</h1>
 
-Быстрый CPU-рендерер `.3mf` и треугольных мешей на **Rust + PyO3 (`abi3-py311`)** для ИИ-агентов и Python-проектов (модуль проекта НГУ **modelator**, Dual Workspace: `Cargo workspace` + `uv workspace`). Работает полностью на CPU без GPU, OpenGL, X11, EGL и браузера и собирается автоматически одной командой `uv sync` (или ставится из готового `.whl`).
+<p align="center">
+  <strong>Быстрый pure-CPU рендерер <code>.3mf</code> и треугольных мешей на Rust + PyO3 (<code>abi3-py311</code>) для Python и ИИ-агентов.</strong><br>
+  Без GPU, OpenGL, X11, EGL, Blender и внешних системных зависимостей.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Cordip/modelator-render/actions/workflows/ci.yml"><img src="https://github.com/Cordip/modelator-render/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/modelator-render/"><img src="https://img.shields.io/pypi/v/modelator-render.svg" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/modelator-render/"><img src="https://img.shields.io/pypi/pyversions/modelator-render.svg" alt="Python versions"></a>
+  <a href="https://github.com/Cordip/modelator-render/releases/latest"><img src="https://img.shields.io/github/v/release/Cordip/modelator-render" alt="GitHub release"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#сравнение-рендера-blender-53-vs-modelator_render">Сравнение</a> ·
+  <a href="#возможности">Возможности</a> ·
+  <a href="#установка">Установка</a> ·
+  <a href="#python-api">Python API</a> ·
+  <a href="#cli-и-agent-skill">CLI &amp; Agent Skill</a> ·
+  <a href="#структура-репозитория">Структура</a> ·
+  <a href="#документация">Документация</a> ·
+  <a href="#лицензия">Лицензия</a>
+</p>
 
 ---
 
@@ -50,59 +72,21 @@
   </tbody>
 </table>
 
-Полный каталог всех 11 ассетов (разделённых на [`high_poly`](assets/high_poly/) и [`low_poly`](assets/low_poly/), с чертежами 2×2 с CAD-сеткой и крупными планами 19.73M Ultra) см. в [assets/README.md](assets/README.md).
+Полный каталог всех 11 ассетов ([`high_poly`](assets/high_poly/) и [`low_poly`](assets/low_poly/), чертежи 2×2 с CAD-сеткой и крупные планы 19.73M Ultra) см. в [assets/README.md](assets/README.md). Исходные скрипты сборки моделей вынесены в [`examples/low_poly/`](examples/low_poly/README.md) и [`examples/high_poly/`](examples/high_poly/README.md) (все `high_poly`-модели сделаны в Blender).
 
 ---
 
-## Структура репозитория
+## Возможности
 
-```text
-modelator-render/
-├── .agents/
-│   └── skills/modelator-render/    # Agent Skill (SKILL.md + references) для ИИ-агентов
-├── Cargo.toml                      # Root Cargo workspace (crates/*, packages/*)
-├── pyproject.toml                  # Root uv workspace (packages/*)
-├── crates/
-│   └── render-core/                # Чистое Rust-ядро без PyO3 (cargo test, fontdue, CAD Cavity, BVH4)
-│       ├── assets/                 # Встроенные 14 КБ подмножества DejaVuSansMono (Regular + Bold)
-│       └── src/                    # math, mesh, meshlet, bvh, simd_rast, tile_rast, rasterizer, camera, grid, font, png_stream, threemf
-├── packages/
-│   └── modelator-render/           # Python-пакет (maturin + PyO3 abi3-py311)
-│       ├── Cargo.toml              # Зависит от crates/render-core + pyo3
-│       ├── pyproject.toml          # maturin + uv cache-keys + sdist exclude
-│       ├── src/lib.rs              # Тонкие PyO3-биндинги
-│       ├── python/modelator_render/# Типизированный Python API (Scene, Camera, models, _native.pyi)
-│       └── tests/                  # Позитивные, краевые и негативные тесты pytest
-├── scripts/
-│   ├── build_assets.py             # Сборка всех локальных .3mf на ПК пользователя (low_poly + high_poly)
-│   └── benchmark_renderers.py      # Изолированные бенчмарки (raster vs bvh4, время и пиковый RSS)
-├── assets/                         # Каталог 3D-ассетов с превью (без .3mf в Git)
-│   ├── low_poly/<name>/            # Превью (Blender, modelator, blueprint) + README
-│   └── high_poly/<name>/           # Превью (Blender, modelator, blueprint) + README
-├── examples/                       # Примеры использования (чертежи, свободная камера, ТЗ-сценарий)
-├── experiments/                    # R&D скрипты сборки hard-surface моделей в Blender
-└── docs/                           # Гайд по API (api_integration.md), спецификация (project_spec.md), архитектура, backlog/ и prompts/
-```
-
----
-
-## Возможности `modelator-render`
-
-- **Автоматическая сборка Rust через `uv sync`** — настроен `maturin` (`profile = "release"`, `abi3-py311`) и `tool.uv.cache-keys` на `crates/render-core` и `packages/modelator-render`.
-- **Чертёжный рендер (3 ортографических проекции в едином масштабе)** — `front`, `right`, `top` (плюс `back`, `left`, `bottom`, `iso`, `iso_back`) в правой системе координат с осью **Z вверх** (миллиметры, по спецификации проекта).
-- **Инженерная координатная сетка (`show_grid=True`) и сглаженный шрифт (`fontdue`)** — бледная сетка с автоматическим шагом `1 / 2 / 5 × 10^k` мм за моделью, выделенные нулевые оси (`X=0, Y=0, Z=0`), линейки координат, сглаженная моноширинная типографика без системных шрифтов и CAD-бейджи для заголовков и габаритов.
-- **Сводный чертёжный лист 2×2 (`render_blueprint`)** — объединяет `FRONT | RIGHT / TOP | ISO` в один PNG с разделителями, координатной сеткой, подписями и габаритами в мм.
-- **CAD-освещение и умные тени (`cavity=True`)** — свет сверху-слева-спереди + мягкий Blinn-Phong specular и Fresnel rim + потоковый Screen-Space CAD Cavity (контактное затенение вогнутых стыков и лёгкая подсветка выпуклых рёбер без падающих теней и без ореолов на силуэтах).
-- **Свободная камера для ИИ-агента (`Camera`)**:
-  - `Camera.look_at(position, target, fov_deg=...)` — установка камеры в любую точку 3D-пространства (перспектива или ортография, с точным отсечением по ближней плоскости);
-  - `Camera.orbit(azimuth_deg, elevation_deg, ...)` — сферический облёт вокруг модели или заданной точки (включая точные полюса `±90°`);
-  - `Camera.focus_box(box_min, box_max, ...)` — автоматический зум на конкретный стык / буферную зону `Joint = {min, max}`;
-  - `Camera.preset("front" | "right" | "top" | "iso")` — стандартные проекции.
-- **Строгая работа с 3MF и геометрией**:
-  - Потоковое чтение `.3mf` (`_rels/.rels` StartPart, автоматическая конвертация `unit` в мм, проверка циклов `<components>` и отражений матриц);
-  - Экспорт в `.3mf` без потери точности координат, с группировкой деталей в `<components>` и опциональной round-trip проверкой (`verify=True`);
-  - Строгая валидация треугольников (отклоняет неверные индексы, NaN/Inf и треугольники нулевой площади) + детектор Z-fighting `scene.detect_z_fighting(...)`.
-- **Сглаживание без роста памяти** (`ssaa=1 | 2 | 4`): по умолчанию **RGSS-4**, для максимального качества доступен **`ssaa=4`** (4×4 = 16 сэмплов/пиксель).
+- **Чертёжный рендер (3 проекции в едином масштабе)** — `front`, `right`, `top` (+ `back`, `left`, `bottom`, `iso`, `iso_back`) в правой системе координат с осью **Z вверх** (миллиметры).
+- **Сводный чертёжный лист 2×2 (`render_blueprint`)** — `FRONT | RIGHT / TOP | ISO` с бледной миллиметровой сеткой (`show_grid=True`, автошаг `1 / 2 / 5 × 10^k` мм, оси `X=0/Y=0/Z=0`, линейки и габариты) и **собственным векторным SDF-шрифтом** на чистом Rust (без сторонних `.ttf` и системных шрифтов).
+- **Свободная камера для ИИ-агента (`Camera`)** — `Camera.look_at`, `Camera.orbit`, `Camera.focus_box` (авто-зум на стык `Joint = {min, max}`), `Camera.preset`.
+- **Кастомный свет (`Light`) и 3D-сечения (`ClipPlane`)** — пресеты освещения (`cad`, `top`, `front`, `dramatic`, `flat`) или произвольный свет в координатах камеры / мира, а также разрез модели плоскостью (`ClipPlane.axis("y", 0.0)`, `ClipPlane.from_point_normal(...)`) с выделением внутренних стенок — работают одинаково в `raster` и `bvh4`.
+- **Строгая работа с `.3mf`, цветами и геометрией**:
+  - Потоковый импорт/экспорт `.3mf` (`_rels/.rels`, автоконвертация `unit` в мм, `<components>`, round-trip `verify=True`).
+  - Поддержка **встроенных цветов `.3mf`** (`<basematerials>` и `<m:colorgroup>`, пообъектные `pid`/`pindex` и потреугольные `pid`/`p1`/`p2`/`p3`) с сохранением при экспорте.
+  - Валидация геометрии и 3D-детектор Z-fighting (`scene.detect_z_fighting()`).
+- **Два чистых Rust CPU-бэкенда** — потоковый SIMD Visibility-Buffer растеризатор (`26.6` fixed-point, RGSS-4 / SSAA 4×4, мешлеты, Early-Z, CAD Cavity) и pure-Rust 4-wide SIMD `BVH4` ray-caster для многомиллионных мешей (`backend="auto" | "raster" | "bvh4"`).
 
 ---
 
@@ -110,10 +94,10 @@ modelator-render/
 
 ### Быстрая установка из PyPI (без Rust и Visual Studio)
 
-Готовые бинарные колёса (`abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) публикуются на **[PyPI](https://pypi.org/project/modelator-render/)** и в **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
+Готовые бинарные колёса (`abi3-py311` — Python 3.11, 3.12, 3.13+) публикуются на **[PyPI](https://pypi.org/project/modelator-render/)** и в **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
 
 ```bash
-# Как библиотека Python (Rust и C-компилятор не нужны):
+# Как библиотека Python (ноль runtime-зависимостей):
 uv pip install modelator-render
 # или: pip install modelator-render
 
@@ -124,151 +108,61 @@ uv tool install modelator-render
 uvx modelator-render --version
 ```
 
----
-
 ### Сборка из исходников
 
-Для разработки и сборки из исходников понадобятся **3 обязательных компонента**: `git`, `uv` (сам скачает Python ≥ 3.11) и **Rust ≥ 1.88** (`rustup`/`cargo`) с системным C-линкером. GPU, OpenGL, X11 и системные библиотеки вроде Mesa/VTK **не требуются**.
+Для разработки понадобятся `git`, [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (сам скачает Python ≥ 3.11), **Rust ≥ 1.88** (`rustup`/`cargo`) и системный C-линкер (`build-essential` на Linux, `xcode-select --install` на macOS, Visual Studio Build Tools на Windows).
 
-### Шаг 1. Установите зависимости окружения
+<details>
+<summary>Команды установки окружения (Linux / macOS / Windows)</summary>
 
-#### 1) `uv` (менеджер окружений и пакетов Python)
+- **`uv`**:
+  - Linux / macOS / WSL2: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+  - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+- **Rust ≥ 1.88**:
+  - Linux / macOS / WSL2: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+  - Windows (PowerShell): `winget install Rustlang.Rustup`
+- **C-линкер**:
+  - Ubuntu / Debian / WSL2: `sudo apt-get update && sudo apt-get install -y build-essential git`
+  - macOS: `xcode-select --install`
+  - Windows (PowerShell):
+    ```powershell
+    winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+    ```
+- **Опционально Blender 4.2+ / 5.x**: нужен **только** для пересборки `high_poly` `.3mf`-примеров (`scripts/build_assets.py --high-poly`).
 
-- **Linux / macOS / WSL2**:
-  ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  ```
-- **Windows (PowerShell)**:
-  ```powershell
-  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-  ```
-- Официальная страница: <https://docs.astral.sh/uv/getting-started/installation/>
-
-> Python отдельно ставить не обязательно — `uv sync` при необходимости автоматически скачает управляемую сборку Python ≥ 3.11.
-
-#### 2) Rust ≥ 1.88 (`rustup` + `cargo`)
-
-- **Linux / macOS / WSL2**:
-  ```bash
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-  source "$HOME/.cargo/env"
-  ```
-- **Windows (PowerShell)**:
-  ```powershell
-  winget install Rustlang.Rustup
-  ```
-  или скачайте установщик `rustup-init.exe` с <https://rustup.rs/>.
-- Если Rust уже установлен, обновите его до актуальной стабильной версии (требуется `rustc >= 1.88`):
-  ```bash
-  rustup update stable
-  ```
-
-#### 3) Системный C-линкер (нужен для сборки Rust-модуля)
-
-- **Ubuntu / Debian / WSL2**:
-  ```bash
-  sudo apt-get update && sudo apt-get install -y build-essential git
-  ```
-- **macOS**:
-  ```bash
-  xcode-select --install
-  ```
-- **Windows (PowerShell, через `winget`, без браузера)**:
-  ```powershell
-  winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-  ```
-  Альтернативно: если ставили Rust через `rustup-init.exe`, установщик сам предложит поставить минимальные Visual Studio Build Tools автоматически; при необходимости их также можно скачать вручную с <https://visualstudio.microsoft.com/visual-cpp-build-tools/> (компонент **«Разработка классических приложений на C++» / Desktop development with C++**).
-
-#### 4) Опционально: Blender 4.2+ / 5.x
-
-Blender **не нужен** для работы `modelator-render`, тестов и `low_poly`-моделей. Он требуется **только** если вы хотите локально пересобрать `high_poly` `.3mf`-ассеты (`scripts/build_assets.py --all`) или рендерить эталонные сравнения в Cycles. Скачать: <https://www.blender.org/download/>.
-
-#### Проверка перед сборкой
-
-```bash
-git --version      # любой актуальный git
-uv --version       # uv >= 0.4
-rustc --version    # rustc >= 1.88.0
-cargo --version
-```
-
----
-
-### Шаг 2. Клонирование и сборка проекта
+</details>
 
 ```bash
 git clone https://github.com/Cordip/modelator-render.git
 cd modelator-render
 uv sync
-```
 
-Команда `uv sync` автоматически создаст `.venv`, подберёт Python ≥ 3.11 и соберёт Rust-расширение `modelator_render._native` в `release`-профиле через `maturin` (~15–30 сек при первой сборке).
-
-### Шаг 3. Проверка работоспособности
-
-```bash
-# 1. Тесты чистого Rust-ядра (crates/render-core)
+# Проверка: тесты Rust + Python
 cargo test -p modelator-render-core
-
-# 2. Тесты Python API, 3MF, камер, Z-fighting, raster и bvh4
 uv run pytest
-
-# 3. Быстрый smoke-тест рендера
-uv run python -c "import modelator_render as mr; sc = mr.Scene.from_parts(mr.models.make_l_bracket()); print(sc, len(sc.render_blueprint()), 'bytes PNG')"
 ```
 
-### Шаг 4. Сборка локальных `.3mf`-ассетов и запуск примеров
-
-Файлы `.3mf` не хранятся в Git и при необходимости собираются локально одним скриптом:
+Сборка локальных `.3mf`-моделей (не хранятся в Git) и запуск примеров:
 
 ```bash
 uv run python scripts/build_assets.py          # собрать low_poly (без Blender, < 1 сек)
 uv run python scripts/build_assets.py --all    # собрать low_poly + high_poly (нужен Blender)
-```
 
-Запуск готовых примеров и бенчмарков:
-
-```bash
 uv run python examples/01_quickstart_blueprint.py
 uv run python examples/02_free_camera_agent.py
 uv run python examples/03_parts_and_3mf.py
-uv run python scripts/benchmark_renderers.py
 ```
 
 ---
 
-## Как использовать (Python API)
+## Python API
 
-> Подробное руководство по подключению пакета в сторонний проект, всем методам `Scene` / `Camera`, выбору `backend="auto" | "raster" | "bvh4"`, паттернам для ИИ-агентов (VLM + base64), FastAPI и Docker см. в **[docs/api_integration.md](docs/api_integration.md)**.
-
-### 1. Базовый чертёжный рендер (по ТЗ `render(mesh, views) -> map<view, PNG>`)
+> Полный гайд по интеграции (VLM + base64, FastAPI, Docker, буферы `float32`/`uint32`, бэкенды) см. в **[docs/api_integration.md](docs/api_integration.md)**.
 
 ```python
-import modelator_render as mr
+from modelator_render import Camera, ClipPlane, Light, Scene
 
-# Из словаря Mesh = {"vertices": ..., "triangles": ...} или пары (vertices, triangles):
-pngs = mr.render(
-    {"vertices": vertices, "triangles": triangles},
-    views=["front", "right", "top"],
-    width=512,
-    height=512,
-    show_grid=True,
-)
-
-# Из нескольких деталей с автоматической раскраской (удобно проверять стыки):
-pngs = mr.render_parts([blade, handle], color_by_part=True, show_grid=True)
-
-# Из .3mf-файла или напрямую из bytes (Model3MF.bytes):
-pngs = mr.render_3mf("assets/low_poly/shovel/shovel.3mf", color_by_part=True)
-pngs = mr.render_3mf_bytes(raw_3mf_bytes, color_by_part=True)
-```
-
-### 2. Переиспользуемая сцена `Scene`, свободная камера и проверка стыков
-
-```python
-from modelator_render import Camera, Scene
-
-# 1. Загружаем 3MF или меш один раз — ускоряющие структуры кэшируются внутри Scene
+# 1. Загружаем .3mf один раз (читает геометрию и встроенные цвета <basematerials>/<m:colorgroup>)
 scene = Scene.from_3mf("assets/low_poly/l_bracket/l_bracket.3mf")
 
 # 2. Проверяем Z-fighting между деталями
@@ -276,10 +170,10 @@ zf = scene.detect_z_fighting()
 if zf["has_z_fighting"]:
     print("Конфликты:", zf["conflict_pairs"], zf["part_pairs"])
 
-# 3. Сводный чертёж 2×2 (Front | Right / Top | Iso + координатная сетка в мм)
+# 3. Сводный чертёж 2×2 (Front | Right / Top | Iso + сетка в мм)
 scene.save_blueprint("out/blueprint.png", panel_width=512, panel_height=512, show_grid=True)
 
-# 4. Свободная расстановка камер агентом (параллельно за один вызов Rust)
+# 4. Свободные камеры + кастомный свет + 3D-разрез (параллельно за один вызов Rust)
 shots = scene.render_cameras(
     {
         "overview": Camera.look_at((220, -300, 260), target=(0, 0, 160), fov_deg=42.0),
@@ -290,54 +184,68 @@ shots = scene.render_cameras(
     width=512,
     height=512,
     color_by_part=True,
+    light=Light.preset("dramatic"),
+    clip_plane=ClipPlane.axis("y", offset=0.0, section_tint=(210, 120, 105)),
 )
 ```
 
 ---
 
-## CLI-инструмент (`uv tool`) и Agent Skill
+## CLI и Agent Skill
 
-Пакет поставляется с консольной утилитой `modelator-render` (компактный TOON-вывод на `stdout`, коды возврата `0`/`1`/`2`) и готовым **Agent Skill** ([`.agents/skills/modelator-render/SKILL.md`](.agents/skills/modelator-render/SKILL.md)), чтобы любой ИИ-агент мог сам инспектировать и рендерить `.3mf`-модели через shell.
-
-### Установка как глобальный CLI-инструмент
-
-```bash
-# 1) Из PyPI (без Rust и Visual Studio, готовые бинарные колёса):
-uv tool install modelator-render
-
-# Или разовый запуск без установки:
-uvx modelator-render blueprint model.3mf --out sheet.png
-
-# 2) Из локального клона репозитория (сборка из исходников, нужен Rust >= 1.88):
-uv tool install ./packages/modelator-render
-```
-
-### Основные команды CLI
+Пакет поставляется с консольной утилитой `modelator-render` (компактный TOON-вывод на `stdout`, коды возврата `0`/`1`/`2`) и готовым **Agent Skill** ([`.agents/skills/modelator-render/SKILL.md`](.agents/skills/modelator-render/SKILL.md)).
 
 ```bash
 modelator-render inspect model.3mf --z-fighting
 modelator-render blueprint model.3mf --out sheet.png
+modelator-render blueprint model.3mf --out section.png --clip y:0 --light dramatic
 modelator-render views model.3mf --out renders/ --views front,right,top,iso --grid
 modelator-render camera model.3mf --out joint.png --mode focus-box --box-min -20,-15,90 --box-max 20,15,120 --projection ortho
 modelator-render check model.3mf
 ```
 
-### Подключение скилла для ИИ-агента
+Чтобы подключить Agent Skill глобально для всех проектов на машине:
 
-- Внутри этого репозитория скилл [`.agents/skills/modelator-render/SKILL.md`](.agents/skills/modelator-render/SKILL.md) подхватывается автоматически (Antigravity / Codex / Claude Code / OpenCode).
-- Чтобы сделать скилл доступным во **всех** проектах на машине, скопируйте или подключите его глобально:
-  ```bash
-  # Например, через npx skills или симлинк в ~/.agents/skills/:
-  ln -s "$(pwd)/.agents/skills/modelator-render" ~/.agents/skills/modelator-render
-  ```
+```bash
+ln -s "$(pwd)/.agents/skills/modelator-render" ~/.agents/skills/modelator-render
+```
+
+---
+
+## Структура репозитория
+
+```text
+modelator-render/
+├── .agents/skills/modelator-render/  # Agent Skill (SKILL.md + references) для ИИ-агентов
+├── .github/workflows/                # ci.yml (PR/push проверки) и release.yml (колёса + PyPI)
+├── Cargo.toml / pyproject.toml       # Dual Workspace (Cargo + uv), единая версия 0.3.0
+├── crates/render-core/               # Чистое Rust-ядро (0 C/C++ deps, собственный SDF-шрифт, BVH4, 3MF)
+├── packages/modelator-render/        # Python-пакет PyO3 abi3-py311 + CLI + тесты pytest
+├── examples/                         # Примеры API (01..04), low_poly/ (Python) и high_poly/ (Blender)
+├── assets/                           # Витрина превью (Blender vs modelator, blueprint 2×2; без .3mf в Git)
+├── scripts/                          # build_assets.py (сборка .3mf локально) и benchmark_renderers.py
+├── docs/                             # api_integration.md, архитектура, project_spec.md, backlog/, prompts/
+├── AGENTS.md / CONTRIBUTING.md       # Руководства для ИИ-агентов и разработчиков
+└── CHANGELOG.md / LICENSE-*          # История релизов и двойная лицензия MIT / Apache-2.0
+```
 
 ---
 
 ## Документация
 
-- **[docs/api_integration.md](docs/api_integration.md)** — полный гайд по интеграции API (подключение в свой проект, `Scene`, `Camera`, Z-fighting, VLM/FastAPI/Docker).
-- [docs/project_spec.md](docs/project_spec.md) — спецификация команды и ТЗ.
-- [docs/cpu_renderers_concepts.md](docs/cpu_renderers_concepts.md) — архитектура CPU-рендерера (Visibility Buffer, SIMD RGSS-4, Fixed-point `26.6`, Hi-Z, мешлеты, pure-Rust `BVH4`) и замеры.
-- [docs/backlog/INDEX.md](docs/backlog/INDEX.md) — бэклог (CSG/`manifold3d`, галтели стыков, SubD).
-- [docs/prompts/blender_hard_surface_subd.md](docs/prompts/blender_hard_surface_subd.md) — эталонный промпт генерации hard-surface моделей.
-- [assets/README.md](assets/README.md) — полный каталог ассетов ([`high_poly`](assets/high_poly/) и [`low_poly`](assets/low_poly/)).
+- **[docs/api_integration.md](docs/api_integration.md)** — полный гайд по Python API (встроенные цвета `.3mf`, `Light`, `ClipPlane`, VLM, FastAPI, Docker).
+- **[examples/README.md](examples/README.md)** — примеры скриптов, [`examples/low_poly/`](examples/low_poly/README.md) и [`examples/high_poly/`](examples/high_poly/README.md) (Blender).
+- **[assets/README.md](assets/README.md)** — полный каталог превью ([`high_poly`](assets/high_poly/) и [`low_poly`](assets/low_poly/)).
+- **[docs/cpu_renderers_concepts.md](docs/cpu_renderers_concepts.md)** — архитектура CPU-рендерера (Visibility Buffer, SIMD RGSS-4, Fixed-point `26.6`, мешлеты, pure-Rust `BVH4`).
+- **[docs/project_spec.md](docs/project_spec.md)** — спецификация команды и ТЗ.
+- **[docs/backlog/INDEX.md](docs/backlog/INDEX.md)** — бэклог (CSG/`manifold3d`, галтели стыков, SubD, STL/OBJ).
+- **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[AGENTS.md](AGENTS.md)**.
+
+---
+
+## Лицензия
+
+Двойная лицензия на ваш выбор:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))

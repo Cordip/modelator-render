@@ -6,7 +6,7 @@ use crate::math::Vec3;
 
 const MINOR_COLOR: [u8; 3] = [228, 233, 240]; // #E4E9F0 — subtle minor grid
 const MAJOR_COLOR: [u8; 3] = [207, 216, 227]; // #CFD8E3 — major grid
-const AXIS_COLOR: [u8; 3] = [166, 180, 198];  // #A6B4C6 — origin X=0/Y=0/Z=0 axis
+const AXIS_COLOR: [u8; 3] = [166, 180, 198]; // #A6B4C6 — origin X=0/Y=0/Z=0 axis
 const TICK_TEXT_COLOR: [u8; 3] = [92, 106, 126];
 const AXIS_TAG_COLOR: [u8; 3] = [56, 70, 92];
 const BADGE_BG_COLOR: [u8; 3] = [250, 251, 253];
@@ -147,7 +147,11 @@ fn safe_grid_index_range(
     minor_step: f64,
     max_lines: i64,
 ) -> Option<(i64, i64)> {
-    if !world_min.is_finite() || !world_max.is_finite() || !minor_step.is_finite() || minor_step <= 0.0 {
+    if !world_min.is_finite()
+        || !world_max.is_finite()
+        || !minor_step.is_finite()
+        || minor_step <= 0.0
+    {
         return None;
     }
     let lo_f = (world_min / minor_step).floor();

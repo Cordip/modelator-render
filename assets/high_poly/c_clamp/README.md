@@ -1,6 +1,6 @@
 # Чугунная струбцина (Heavy-Duty C-Clamp)
 
-> **High-Poly · Инструмент** · [Скрипт генерации](../../../experiments/pilot_c_clamp/blender_bpy_v2/build_clamp.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
+> **High-Poly · Инструмент** · [Скрипт генерации](../../../examples/high_poly/c_clamp/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
 
 Литая SubD-рама с вогнутыми галтелями без сырых Boolean-стыков, трапецеидальный винт, шарнирная пята и вороток в муфте с фаской.
 

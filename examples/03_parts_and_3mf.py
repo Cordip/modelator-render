@@ -43,10 +43,10 @@ def main() -> None:
 
     min1, max1 = r1.bounds
     min2, max2 = r2.bounds
-    u_min = tuple(min(a, b) for a, b in zip(min1, min2))
-    u_max = tuple(max(a, b) for a, b in zip(max1, max2))
-    u_center = tuple((a + b) * 0.5 for a, b in zip(u_min, u_max))
-    u_half = max(b - a for a, b in zip(u_min, u_max)) * 0.5 * 1.15
+    u_min = tuple(min(a, b) for a, b in zip(min1, min2, strict=True))
+    u_max = tuple(max(a, b) for a, b in zip(max1, max2, strict=True))
+    u_center = tuple((a + b) * 0.5 for a, b in zip(u_min, u_max, strict=True))
+    u_half = max(b - a for a, b in zip(u_min, u_max, strict=True)) * 0.5 * 1.15
 
     shared_cameras = {
         "front": Camera.look_at(

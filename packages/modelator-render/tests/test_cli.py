@@ -6,9 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 import modelator_render as mr
+import pytest
 from modelator_render.cli import main as cli_main
 
 
@@ -19,7 +18,9 @@ def _make_sample_3mf(tmp_path: Path, *, bad_zfight: bool = False) -> Path:
     return out
 
 
-def test_cli_home_help_and_version(capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_home_help_and_version(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _make_sample_3mf(tmp_path)
     monkeypatch.chdir(tmp_path)
 
@@ -55,7 +56,12 @@ def test_cli_inspect_blueprint_views_and_camera_modes(
 
     # 2. blueprint
     sheet = tmp_path / "out" / "sheet.png"
-    assert cli_main(["blueprint", str(model), "--out", str(sheet), "--panel-width", "128", "--panel-height", "128"]) == 0
+    assert (
+        cli_main(
+            ["blueprint", str(model), "--out", str(sheet), "--panel-width", "128", "--panel-height", "128"]
+        )
+        == 0
+    )
     out = capsys.readouterr().out
     assert "size_px: 256x256" in out
     assert sheet.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
@@ -106,14 +112,15 @@ def test_cli_inspect_blueprint_views_and_camera_modes(
         ]
     ):
         img = tmp_path / f"cam_{idx}.png"
-        assert cli_main(["camera", str(model), "--out", str(img), "--width", "96", "--height", "96", *extra]) == 0
+        assert (
+            cli_main(["camera", str(model), "--out", str(img), "--width", "96", "--height", "96", *extra])
+            == 0
+        )
         assert img.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         capsys.readouterr()
 
 
-def test_cli_check_clean_and_z_fighting_conflict(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
+def test_cli_check_clean_and_z_fighting_conflict(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     clean = _make_sample_3mf(tmp_path, bad_zfight=False)
     assert cli_main(["check", str(clean)]) == 0
     assert "z_fighting: 0 conflicts found" in capsys.readouterr().out
@@ -184,3 +191,88 @@ def test_cli_negative_errors_exit_codes_and_module_invocation(
     assert proc.returncode == 0
     assert "tris: 1024" in proc.stdout
     assert proc.stderr == ""
+
+
+def test_cli_light_clip_and_embedded_colors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify --light, --light-world, --clip, --section-tint, and embedded_colors in CLI."""
+    v1, t1 = mr.models.make_box(-20, -2, -10, 10, 0, 20)
+    v2, t2 = mr.models.make_box(2, 20, -10, 10, 0, 20)
+    colored_3mf = tmp_path / "colored.3mf"
+    mr.Scene.from_parts(
+        [
+            {"id": "red_part", "vertices": v1, "triangles": t1, "color": (220, 40, 40)},
+            {"id": "green_part", "vertices": v2, "triangles": t2, "color": (40, 200, 60)},
+        ]
+    ).save_3mf(colored_3mf)
+
+    # inspect reports embedded_colors: true
+    assert cli_main(["inspect", str(colored_3mf)]) == 0
+    out = capsys.readouterr().out
+    assert "embedded_colors: true" in out
+
+    # blueprint with --clip + --section-tint + --light preset
+    bp_cut = tmp_path / "bp_cut.png"
+    assert (
+        cli_main(
+            [
+                "blueprint",
+                str(colored_3mf),
+                "--out",
+                str(bp_cut),
+                "--panel-width",
+                "160",
+                "--panel-height",
+                "160",
+                "--ssaa",
+                "1",
+                "--clip",
+                "y:0",
+                "--section-tint",
+                "210,100,90",
+                "--light",
+                "dramatic",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert bp_cut.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    # camera with custom world-space light vector and arbitrary plane clip
+    cam_out = tmp_path / "cam_cut.png"
+    assert (
+        cli_main(
+            [
+                "camera",
+                str(colored_3mf),
+                "--out",
+                str(cam_out),
+                "--mode",
+                "orbit",
+                "--width",
+                "160",
+                "--height",
+                "160",
+                "--ssaa",
+                "1",
+                "--light",
+                "1,-1,2",
+                "--light-world",
+                "--clip",
+                "1,0,0,-5",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert cam_out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Negative CLI usage checks -> exit 2
+    assert cli_main(["blueprint", str(colored_3mf), "--out", str(bp_cut), "--light-world"]) == 2
+    capsys.readouterr()
+    assert (
+        cli_main(["blueprint", str(colored_3mf), "--out", str(bp_cut), "--section-tint", "200,100,100"]) == 2
+    )
+    capsys.readouterr()
+    assert cli_main(["blueprint", str(colored_3mf), "--out", str(bp_cut), "--clip", "bad_spec"]) == 2
+    capsys.readouterr()

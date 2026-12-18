@@ -88,6 +88,307 @@ impl AaMode {
     }
 }
 
+/// Customizable directional CAD lighting rig (supported identically by both `raster` and `bvh4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightConfig {
+    /// Key light direction (pointing from surface toward the light source).
+    /// Interpreted in camera space (`+X` right, `+Y` up, `-Z` toward camera) unless `world_space` is true.
+    pub key_dir: [f32; 3],
+    /// Secondary fill light direction (pointing from surface toward the fill light).
+    pub fill_dir: [f32; 3],
+    /// When `true`, `key_dir` and `fill_dir` are in world space (Z-up) instead of camera space.
+    pub world_space: bool,
+    /// Key light diffuse intensity (default `0.62`).
+    pub key_intensity: f32,
+    /// Fill light diffuse intensity (default `0.19`).
+    pub fill_intensity: f32,
+    /// Base hemisphere ambient intensity (default `0.23`).
+    pub ambient: f32,
+    /// Blinn-Phong specular highlight intensity (default `0.16`).
+    pub specular: f32,
+    /// Blinn-Phong specular exponent (default `16.0`).
+    pub shininess: f32,
+    /// Fresnel rim highlight intensity (default `0.055`).
+    pub rim: f32,
+}
+
+impl Default for LightConfig {
+    fn default() -> Self {
+        Self {
+            key_dir: [-0.460_977_2, 0.561_189_7, -0.686_455_3],
+            fill_dir: [0.719_645_8, -0.249_877_0, -0.647_681_2],
+            world_space: false,
+            key_intensity: 0.62,
+            fill_intensity: 0.19,
+            ambient: 0.23,
+            specular: 0.16,
+            shininess: 16.0,
+            rim: 0.055,
+        }
+    }
+}
+
+impl LightConfig {
+    /// Built-in studio lighting presets (`"cad"`, `"top"`, `"front"`, `"dramatic"`, `"flat"`).
+    pub fn preset(name: &str) -> Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "cad" | "default" | "studio" => Ok(Self::default()),
+            "top" | "overhead" => Ok(Self {
+                key_dir: [-0.15, 0.90, -0.41],
+                fill_dir: [0.45, -0.20, -0.87],
+                world_space: false,
+                key_intensity: 0.66,
+                fill_intensity: 0.22,
+                ambient: 0.24,
+                specular: 0.14,
+                shininess: 20.0,
+                rim: 0.06,
+            }),
+            "front" | "headlamp" => Ok(Self {
+                key_dir: [-0.12, 0.14, -0.98],
+                fill_dir: [0.55, -0.30, -0.78],
+                world_space: false,
+                key_intensity: 0.72,
+                fill_intensity: 0.14,
+                ambient: 0.22,
+                specular: 0.12,
+                shininess: 16.0,
+                rim: 0.03,
+            }),
+            "dramatic" | "raking" => Ok(Self {
+                key_dir: [-0.82, 0.44, -0.37],
+                fill_dir: [0.72, -0.32, -0.62],
+                world_space: false,
+                key_intensity: 0.78,
+                fill_intensity: 0.12,
+                ambient: 0.15,
+                specular: 0.24,
+                shininess: 28.0,
+                rim: 0.10,
+            }),
+            "flat" | "albedo" => Ok(Self {
+                key_dir: [0.0, 0.0, -1.0],
+                fill_dir: [0.0, 0.0, -1.0],
+                world_space: false,
+                key_intensity: 0.15,
+                fill_intensity: 0.0,
+                ambient: 0.85,
+                specular: 0.0,
+                shininess: 16.0,
+                rim: 0.0,
+            }),
+            other => Err(format!(
+                "Unknown light preset '{other}'. Expected 'cad', 'top', 'front', 'dramatic', or 'flat'."
+            )),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let check_dir = |d: [f32; 3], label: &str| -> Result<(), String> {
+            if !d[0].is_finite() || !d[1].is_finite() || !d[2].is_finite() {
+                return Err(format!("Light {label} contains non-finite values"));
+            }
+            let len_sq =
+                d[0] as f64 * d[0] as f64 + d[1] as f64 * d[1] as f64 + d[2] as f64 * d[2] as f64;
+            if len_sq <= 1e-18 {
+                return Err(format!("Light {label} must be non-zero"));
+            }
+            Ok(())
+        };
+        check_dir(self.key_dir, "key_dir")?;
+        check_dir(self.fill_dir, "fill_dir")?;
+        for (val, name, lo, hi) in [
+            (self.key_intensity, "key_intensity", 0.0f32, 4.0f32),
+            (self.fill_intensity, "fill_intensity", 0.0, 4.0),
+            (self.ambient, "ambient", 0.0, 2.0),
+            (self.specular, "specular", 0.0, 2.0),
+            (self.shininess, "shininess", 1.0, 512.0),
+            (self.rim, "rim", 0.0, 2.0),
+        ] {
+            if !val.is_finite() || val < lo || val > hi {
+                return Err(format!(
+                    "Light {name} must be finite in {lo}..={hi}, got {val}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve light directions into normalized camera-space vectors for a specific camera.
+    pub(crate) fn resolve(&self, basis: &crate::math::CameraBasis) -> ResolvedLight {
+        let normalize_dir = |d: [f32; 3]| -> Vec3 {
+            let v = if self.world_space {
+                Vec3::new(
+                    d[0] * basis.right.x + d[1] * basis.right.y + d[2] * basis.right.z,
+                    d[0] * basis.up.x + d[1] * basis.up.y + d[2] * basis.up.z,
+                    d[0] * basis.forward.x + d[1] * basis.forward.y + d[2] * basis.forward.z,
+                )
+            } else {
+                Vec3::from_array(d)
+            };
+            let len = (v.x as f64 * v.x as f64 + v.y as f64 * v.y as f64 + v.z as f64 * v.z as f64)
+                .sqrt();
+            if len > 1e-12 && len.is_finite() {
+                Vec3::new(
+                    (v.x as f64 / len) as f32,
+                    (v.y as f64 / len) as f32,
+                    (v.z as f64 / len) as f32,
+                )
+            } else {
+                Vec3::new(0.0, 0.0, -1.0)
+            }
+        };
+        let key = normalize_dir(self.key_dir);
+        let fill = normalize_dir(self.fill_dir);
+        let hx = key.x as f64;
+        let hy = key.y as f64;
+        let hz = key.z as f64 - 1.0;
+        let hlen = (hx * hx + hy * hy + hz * hz).sqrt();
+        let half_vec = if hlen > 1e-12 && hlen.is_finite() {
+            Vec3::new((hx / hlen) as f32, (hy / hlen) as f32, (hz / hlen) as f32)
+        } else {
+            Vec3::new(0.0, 0.0, -1.0)
+        };
+        ResolvedLight {
+            key,
+            fill,
+            half_vec,
+            key_intensity: self.key_intensity,
+            fill_intensity: self.fill_intensity,
+            ambient: self.ambient,
+            specular: self.specular,
+            shininess: self.shininess,
+            rim: self.rim,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedLight {
+    pub key: Vec3,
+    pub fill: Vec3,
+    pub half_vec: Vec3,
+    pub key_intensity: f32,
+    pub fill_intensity: f32,
+    pub ambient: f32,
+    pub specular: f32,
+    pub shininess: f32,
+    pub rim: f32,
+}
+
+/// World-space 3D cross-section clipping plane (`dot(normal, p) >= offset` is kept).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipPlane {
+    /// Plane normal pointing toward the KEPT half-space (normalized automatically).
+    pub normal: [f32; 3],
+    /// Signed offset along unit normal (`dot(unit_normal, p) >= offset` is kept).
+    pub offset: f32,
+    /// Optional RGB tint applied to interior backfaces revealed by the section cut.
+    pub section_tint: Option<[u8; 3]>,
+}
+
+impl ClipPlane {
+    /// Construct a clip plane from normal `(nx, ny, nz)` and signed offset.
+    pub fn new(
+        normal: [f32; 3],
+        offset: f32,
+        section_tint: Option<[u8; 3]>,
+    ) -> Result<Self, String> {
+        let cp = Self {
+            normal,
+            offset,
+            section_tint,
+        };
+        cp.validate()?;
+        Ok(cp.normalized())
+    }
+
+    /// Construct an axis-aligned section plane (`"x"`, `"y"`, or `"z"`).
+    /// When `flip == false`, keeps `coord >= offset`; when `flip == true`, keeps `coord <= offset`.
+    pub fn axis(
+        axis: &str,
+        offset: f32,
+        flip: bool,
+        section_tint: Option<[u8; 3]>,
+    ) -> Result<Self, String> {
+        let sign = if flip { -1.0f32 } else { 1.0f32 };
+        let normal = match axis.to_ascii_lowercase().as_str() {
+            "x" => [sign, 0.0, 0.0],
+            "y" => [0.0, sign, 0.0],
+            "z" => [0.0, 0.0, sign],
+            other => {
+                return Err(format!(
+                    "Unknown clip axis '{other}'. Expected 'x', 'y', or 'z'."
+                ));
+            }
+        };
+        let signed_off = if flip { -offset } else { offset };
+        Self::new(normal, signed_off, section_tint)
+    }
+
+    /// Construct a clip plane passing through `point` keeping the side pointed to by `normal`.
+    pub fn from_point_normal(
+        point: [f32; 3],
+        normal: [f32; 3],
+        section_tint: Option<[u8; 3]>,
+    ) -> Result<Self, String> {
+        if !point[0].is_finite() || !point[1].is_finite() || !point[2].is_finite() {
+            return Err("ClipPlane point must be finite".to_string());
+        }
+        let unit = Self::new(normal, 0.0, section_tint)?;
+        let off = (unit.normal[0] as f64 * point[0] as f64
+            + unit.normal[1] as f64 * point[1] as f64
+            + unit.normal[2] as f64 * point[2] as f64) as f32;
+        if !off.is_finite() {
+            return Err("ClipPlane offset overflowed f32".to_string());
+        }
+        Ok(Self {
+            normal: unit.normal,
+            offset: off,
+            section_tint,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.normal[0].is_finite()
+            || !self.normal[1].is_finite()
+            || !self.normal[2].is_finite()
+            || !self.offset.is_finite()
+        {
+            return Err("ClipPlane normal and offset must be finite".to_string());
+        }
+        let len_sq = self.normal[0] as f64 * self.normal[0] as f64
+            + self.normal[1] as f64 * self.normal[1] as f64
+            + self.normal[2] as f64 * self.normal[2] as f64;
+        if !len_sq.is_finite() || len_sq <= 1e-18 {
+            return Err("ClipPlane normal must be non-zero".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn normalized(&self) -> Self {
+        let len = (self.normal[0] as f64 * self.normal[0] as f64
+            + self.normal[1] as f64 * self.normal[1] as f64
+            + self.normal[2] as f64 * self.normal[2] as f64)
+            .sqrt();
+        Self {
+            normal: [
+                (self.normal[0] as f64 / len) as f32,
+                (self.normal[1] as f64 / len) as f32,
+                (self.normal[2] as f64 / len) as f32,
+            ],
+            offset: self.offset,
+            section_tint: self.section_tint,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn signed_dist_f64(&self, p: [f64; 3]) -> f64 {
+        self.normal[0] as f64 * p[0] + self.normal[1] as f64 * p[1] + self.normal[2] as f64 * p[2]
+            - self.offset as f64
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
     pub width: u32,
@@ -100,7 +401,11 @@ pub struct RenderOptions {
     pub cavity: bool,
     pub background: [u8; 3],
     pub base_color: [u8; 3],
+    /// When `true`, `base_color` explicitly overrides embedded 3MF material/color-group colors.
+    pub base_color_override: bool,
     pub backend: RenderBackend,
+    pub light: LightConfig,
+    pub clip_plane: Option<ClipPlane>,
 }
 
 impl Default for RenderOptions {
@@ -116,7 +421,10 @@ impl Default for RenderOptions {
             cavity: true,
             background: [245, 247, 250],
             base_color: [148, 174, 206],
+            base_color_override: false,
             backend: RenderBackend::Auto,
+            light: LightConfig::default(),
+            clip_plane: None,
         }
     }
 }
@@ -140,12 +448,20 @@ pub(crate) const fn pack_rgb(rgb: [u8; 3]) -> u32 {
 
 #[inline(always)]
 fn fmin(a: f32, b: f32) -> f32 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 #[inline(always)]
 fn fmax(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// Compact 8-byte band entry `(TriRef, u16)`.
@@ -254,12 +570,16 @@ struct PreparedView {
     backface_culling: bool,
     color_by_part: bool,
     base_color: [u8; 3],
+    base_color_override: bool,
+    has_part_colors: bool,
+    light: ResolvedLight,
+    clip_plane: Option<ClipPlane>,
     proj_verts: Vec<[f32; 3]>,
     persp: Option<PerspParams>,
     clipped_tris: Vec<ClippedTri>,
     enter_offsets: Vec<usize>,
     enter_tris: Vec<TriRef>,
-    part_ends: Vec<(usize, u32)>,
+    part_ends: Vec<(usize, u32, Option<[u8; 3]>)>,
     grid: Option<OrthoGrid>,
 }
 
@@ -272,19 +592,21 @@ pub(crate) fn shade_triangle(
     c2: Vec3,
     base: [u8; 3],
     is_perspective: bool,
+    light: &ResolvedLight,
+    clip_plane: Option<&ClipPlane>,
 ) -> Option<u32> {
     let e1 = c1.sub(c0);
     let e2 = c2.sub(c0);
     let n_fast = e1.cross(e2);
     let n_len_sq_f = n_fast.length_sq();
-    let normal = if n_len_sq_f > 1e-24 && n_len_sq_f.is_finite() {
+    let (normal, flipped) = if n_len_sq_f > 1e-24 && n_len_sq_f.is_finite() {
         let inv_len = 1.0 / n_len_sq_f.sqrt();
         let flip = if is_perspective {
             n_fast.dot(c0) > 0.0
         } else {
             n_fast.z > 0.0
         };
-        n_fast.scale(if flip { -inv_len } else { inv_len })
+        (n_fast.scale(if flip { -inv_len } else { inv_len }), flip)
     } else {
         let e1x = c1.x as f64 - c0.x as f64;
         let e1y = c1.y as f64 - c0.y as f64;
@@ -323,51 +645,181 @@ pub(crate) fn shade_triangle(
             nz > 0.0
         };
         let sign = if flip { -inv_len } else { inv_len };
-        Vec3::new((nx * sign) as f32, (ny * sign) as f32, (nz * sign) as f32)
+        (
+            Vec3::new((nx * sign) as f32, (ny * sign) as f32, (nz * sign) as f32),
+            flip,
+        )
     };
 
-    // Classic CAD light-from-top-left-front rig in camera space (+X right, +Y up, -Z toward camera):
-    let key = Vec3::new(-0.460_977_2, 0.561_189_7, -0.686_455_3);
-    let fill = Vec3::new(0.719_645_8, -0.249_877_0, -0.647_681_2);
-    let diff_key = fmax(normal.dot(key), 0.0);
-    let diff_fill = fmax(normal.dot(fill), 0.0);
-    let hemi = 0.23 + 0.06 * (normal.y * 0.5 + 0.5);
-    let diffuse = fmin(fmax(hemi + 0.62 * diff_key + 0.19 * diff_fill, 0.0), 1.0);
+    // When a 3D cross-section clip plane is active, visually distinguish revealed interior backfaces.
+    // Note: in our camera basis `(right, up, +forward)`, `right × up = -forward`, so outward-facing
+    // CCW front triangles have `flipped == true` and interior backfaces have `flipped == false`.
+    let eff_base = if !flipped {
+        if let Some(cp) = clip_plane {
+            if let Some(tint) = cp.section_tint {
+                tint
+            } else {
+                [
+                    ((base[0] as f32) * 0.78) as u8,
+                    ((base[1] as f32) * 0.74) as u8,
+                    ((base[2] as f32) * 0.70) as u8,
+                ]
+            }
+        } else {
+            base
+        }
+    } else {
+        base
+    };
 
-    // Pre-normalized half-vector `normalize(key + (0, 0, -1))` avoids sqrt+div per visible face!
-    const HALF_VEC: Vec3 = Vec3::new(-0.251_052_0, 0.305_628_5, -0.918_457_4);
-    let ndoth = fmax(normal.dot(HALF_VEC), 0.0);
-    let s2 = ndoth * ndoth;
-    let s4 = s2 * s2;
-    let s8 = s4 * s4;
-    let spec = s8 * s8;
+    let diff_key = fmax(normal.dot(light.key), 0.0);
+    let diff_fill = fmax(normal.dot(light.fill), 0.0);
+    let hemi = light.ambient + 0.06 * (normal.y * 0.5 + 0.5);
+    let diffuse = fmin(
+        fmax(
+            hemi + light.key_intensity * diff_key + light.fill_intensity * diff_fill,
+            0.0,
+        ),
+        1.0,
+    );
 
-    let ndotv = fmax(-normal.z, 0.0);
-    let omv = 1.0 - ndotv;
-    let rim = (omv * omv * omv) * (0.35 + 0.65 * fmax(normal.y, 0.0));
+    let spec = if light.specular > 0.0 {
+        let ndoth = fmax(normal.dot(light.half_vec), 0.0);
+        if (light.shininess - 16.0).abs() < 1e-4 {
+            let s2 = ndoth * ndoth;
+            let s4 = s2 * s2;
+            let s8 = s4 * s4;
+            s8 * s8
+        } else if ndoth > 0.0 {
+            ndoth.powf(light.shininess)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
 
-    let highlight = (0.16 * spec + 0.055 * rim) * 255.0;
-    let r = fmin(fmax(base[0] as f32 * diffuse + highlight, 0.0), 255.0);
-    let g = fmin(fmax(base[1] as f32 * diffuse + highlight, 0.0), 255.0);
-    let b = fmin(fmax(base[2] as f32 * diffuse + highlight, 0.0), 255.0);
-    Some(pack_rgb([(r + 0.5) as u8, (g + 0.5) as u8, (b + 0.5) as u8]))
+    let rim = if light.rim > 0.0 {
+        let ndotv = fmax(-normal.z, 0.0);
+        let omv = 1.0 - ndotv;
+        (omv * omv * omv) * (0.35 + 0.65 * fmax(normal.y, 0.0))
+    } else {
+        0.0
+    };
+
+    let highlight = (light.specular * spec + light.rim * rim) * 255.0;
+    let r = fmin(fmax(eff_base[0] as f32 * diffuse + highlight, 0.0), 255.0);
+    let g = fmin(fmax(eff_base[1] as f32 * diffuse + highlight, 0.0), 255.0);
+    let b = fmin(fmax(eff_base[2] as f32 * diffuse + highlight, 0.0), 255.0);
+    Some(pack_rgb([
+        (r + 0.5) as u8,
+        (g + 0.5) as u8,
+        (b + 0.5) as u8,
+    ]))
 }
 
 #[inline(always)]
-pub(crate) fn part_color(part_index: u32, color_by_part: bool, base_color: [u8; 3]) -> [u8; 3] {
+pub(crate) fn resolve_tri_color(
+    scene: &Scene,
+    tri_idx: usize,
+    part_index: u32,
+    part_embedded_color: Option<[u8; 3]>,
+    color_by_part: bool,
+    base_color: [u8; 3],
+    base_color_override: bool,
+) -> [u8; 3] {
     if color_by_part {
         PART_PALETTE[(part_index as usize) % PART_PALETTE.len()]
+    } else if base_color_override {
+        base_color
+    } else if let Some(rgb) = scene.triangle_embedded_color(tri_idx, part_embedded_color) {
+        rgb
     } else {
         base_color
     }
 }
 
-fn clip_near_plane(
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
-    near: f32,
-) -> (usize, [(Vec3, Vec3, Vec3); 2]) {
+/// Watertight `f64` triangle clipper against a world-space half-space `dot(n, p) >= offset`.
+/// Canonical edge ordering guarantees adjacent triangles sharing an edge compute bit-identical
+/// intersection points along the section boundary.
+fn clip_world_triangle_plane(
+    w0: [f32; 3],
+    w1: [f32; 3],
+    w2: [f32; 3],
+    cp: &ClipPlane,
+) -> (usize, [([f64; 3], [f64; 3], [f64; 3]); 2]) {
+    let verts = [
+        [w0[0] as f64, w0[1] as f64, w0[2] as f64],
+        [w1[0] as f64, w1[1] as f64, w1[2] as f64],
+        [w2[0] as f64, w2[1] as f64, w2[2] as f64],
+    ];
+    let dists = [
+        cp.signed_dist_f64(verts[0]),
+        cp.signed_dist_f64(verts[1]),
+        cp.signed_dist_f64(verts[2]),
+    ];
+    let inside = [dists[0] >= 0.0, dists[1] >= 0.0, dists[2] >= 0.0];
+    let mut poly = [[0.0f64; 3]; 4];
+    let mut count = 0usize;
+
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let a = verts[i];
+        let b = verts[j];
+        let da = dists[i];
+        let db = dists[j];
+        let a_in = inside[i];
+        let b_in = inside[j];
+
+        if a_in && count < 4 {
+            poly[count] = a;
+            count += 1;
+        }
+        if a_in != b_in {
+            // Canonical ordering by distance (then coordinates) keeps shared edges watertight.
+            let (lo, hi, dlo, dhi) = if da < db || (da == db && a < b) {
+                (a, b, da, db)
+            } else {
+                (b, a, db, da)
+            };
+            let denom = dhi - dlo;
+            let t = if denom.abs() > 1e-30 {
+                (-dlo / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let pt = [
+                lo[0] + t * (hi[0] - lo[0]),
+                lo[1] + t * (hi[1] - lo[1]),
+                lo[2] + t * (hi[2] - lo[2]),
+            ];
+            if count < 4 {
+                poly[count] = pt;
+                count += 1;
+            }
+        }
+    }
+
+    match count {
+        3 => (
+            1,
+            [(poly[0], poly[1], poly[2]), ([0.0; 3], [0.0; 3], [0.0; 3])],
+        ),
+        4 => (
+            2,
+            [(poly[0], poly[1], poly[2]), (poly[0], poly[2], poly[3])],
+        ),
+        _ => (
+            0,
+            [
+                ([0.0; 3], [0.0; 3], [0.0; 3]),
+                ([0.0; 3], [0.0; 3], [0.0; 3]),
+            ],
+        ),
+    }
+}
+
+fn clip_near_plane(v0: Vec3, v1: Vec3, v2: Vec3, near: f32) -> (usize, [(Vec3, Vec3, Vec3); 2]) {
     let near_d = near as f64;
     let verts = [
         [v0.x as f64, v0.y as f64, v0.z as f64],
@@ -945,45 +1397,149 @@ impl PreparedView {
             }
         }
 
-        // 3. Band Binning in Front-to-Back Cluster Order + Guard-Band 2D Clipping when needed.
+        // 3. Band Binning in Front-to-Back Cluster Order + 3D Clip Plane + Guard-Band 2D Clipping.
         let rw_i = rw as i32;
         let rh_i = rh as i32;
         let tile_sub_i = tile_sub as i32;
         let max_band = (num_bands - 1) as i32;
-        let part_ends: Vec<(usize, u32)> = scene
+        let clip_plane = opts.clip_plane.map(|cp| cp.normalized());
+        let resolved_light = opts.light.resolve(&basis);
+        let has_part_colors = scene.parts.iter().any(|p| p.color.is_some());
+        let part_ends: Vec<(usize, u32, Option<[u8; 3]>)> = scene
             .parts
             .iter()
-            .map(|p| (p.tri_end, p.part_index))
+            .map(|p| (p.tri_end, p.part_index, p.color))
             .collect();
 
-        let emit_strip_entries = |tref: TriRef,
-                                  b0: usize,
-                                  b1: usize,
-                                  local_counts: &mut [usize],
-                                  local_entries: &mut Vec<BinEntry>| {
-            local_counts[b0] += 1;
-            local_entries.push(BinEntry {
-                tref,
-                band: b0 as u16,
-            });
-            if num_strips > 1 {
-                let s0 = b0 / strip_bands;
-                let s1 = b1 / strip_bands;
-                for s in (s0 + 1)..=s1 {
-                    let sb = s * strip_bands;
-                    if sb < num_bands {
-                        local_counts[sb] += 1;
-                        local_entries.push(BinEntry {
-                            tref,
-                            band: sb as u16,
-                        });
+        // Precompute projection transform closures for 3D-clipped world vertices (only hit on straddling tris).
+        let (ortho_hw, ortho_hh, ortho_m) = match cam.projection {
+            ResolvedProjection::Orthographic { half_extent } => {
+                let min_dim = (rw.min(rh)) as f64;
+                let ppu = min_dim / (2.0 * half_extent.max(1e-12));
+                (
+                    rw as f64 * 0.5,
+                    rh as f64 * 0.5,
+                    [
+                        basis.right.x as f64 * ppu,
+                        basis.right.y as f64 * ppu,
+                        basis.right.z as f64 * ppu,
+                        -basis.up.x as f64 * ppu,
+                        -basis.up.y as f64 * ppu,
+                        -basis.up.z as f64 * ppu,
+                        basis.forward.x as f64 * ppu,
+                        basis.forward.y as f64 * ppu,
+                        basis.forward.z as f64 * ppu,
+                    ],
+                )
+            }
+            ResolvedProjection::Perspective { .. } => (0.0, 0.0, [0.0; 9]),
+        };
+        let persp_m = [
+            basis.right.x as f64,
+            basis.right.y as f64,
+            basis.right.z as f64,
+            basis.up.x as f64,
+            basis.up.y as f64,
+            basis.up.z as f64,
+            basis.forward.x as f64,
+            basis.forward.y as f64,
+            basis.forward.z as f64,
+        ];
+
+        let emit_strip_entries =
+            |tref: TriRef,
+             b0: usize,
+             b1: usize,
+             local_counts: &mut [usize],
+             local_entries: &mut Vec<BinEntry>| {
+                local_counts[b0] += 1;
+                local_entries.push(BinEntry {
+                    tref,
+                    band: b0 as u16,
+                });
+                if num_strips > 1 {
+                    let s0 = b0 / strip_bands;
+                    let s1 = b1 / strip_bands;
+                    for s in (s0 + 1)..=s1 {
+                        let sb = s * strip_bands;
+                        if sb < num_bands {
+                            local_counts[sb] += 1;
+                            local_entries.push(BinEntry {
+                                tref,
+                                band: sb as u16,
+                            });
+                        }
                     }
                 }
+            };
+
+        let emit_screen_clipped_tri = |p0: [f32; 3],
+                                       p1: [f32; 3],
+                                       p2: [f32; 3],
+                                       orig_u32: u32,
+                                       local_counts: &mut [usize],
+                                       local_entries: &mut Vec<BinEntry>,
+                                       local_clipped: &mut Vec<ClippedTri>|
+         -> Result<(), String> {
+            if exceeds_guard_band(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i) {
+                let (ng, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
+                for &(ga, gb, gc) in gtris.iter().take(ng) {
+                    let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                        ga[0],
+                        ga[1],
+                        gb[0],
+                        gb[1],
+                        gc[0],
+                        gc[1],
+                        rw_i,
+                        rh_i,
+                        is_rgss4,
+                        opts.backface_culling,
+                    ) else {
+                        continue;
+                    };
+                    let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                    let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                    let ci = local_clipped.len();
+                    local_clipped.push(ClippedTri {
+                        v0: ga,
+                        v1: gb,
+                        v2: gc,
+                        orig_tri_idx: orig_u32,
+                    });
+                    emit_strip_entries(TriRef::clipped(ci)?, b0, b1, local_counts, local_entries);
+                }
+            } else {
+                let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                    p0[0],
+                    p0[1],
+                    p1[0],
+                    p1[1],
+                    p2[0],
+                    p2[1],
+                    rw_i,
+                    rh_i,
+                    is_rgss4,
+                    opts.backface_culling,
+                ) else {
+                    return Ok(());
+                };
+                let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                let ci = local_clipped.len();
+                local_clipped.push(ClippedTri {
+                    v0: p0,
+                    v1: p1,
+                    v2: p2,
+                    orig_tri_idx: orig_u32,
+                });
+                emit_strip_entries(TriRef::clipped(ci)?, b0, b1, local_counts, local_entries);
             }
+            Ok(())
         };
 
         // Helper to emit a single triangle (ortho or perspective) into local band counts/entries,
-        // automatically handling perspective near-plane clipping and 2D guard-band clipping.
+        // automatically handling 3D clip plane, perspective near-plane clipping, and 2D guard-band clipping.
         // Shading is fully deferred even for clipped fragments via `orig_tri_idx` (A5 + S2).
         let process_triangle = |tri_idx: usize,
                                 local_counts: &mut [usize],
@@ -993,6 +1549,117 @@ impl PreparedView {
             let orig_u32 = u32::try_from(tri_idx)
                 .map_err(|_| "Triangle index exceeds u32::MAX".to_string())?;
             let [i0, i1, i2] = scene.indices[tri_idx];
+
+            // Optional 3D world-space cross-section clip plane.
+            if let Some(ref cp) = clip_plane {
+                let w0 = scene.vertices[i0 as usize];
+                let w1 = scene.vertices[i1 as usize];
+                let w2 = scene.vertices[i2 as usize];
+                let d0 = cp.signed_dist_f64([w0[0] as f64, w0[1] as f64, w0[2] as f64]);
+                let d1 = cp.signed_dist_f64([w1[0] as f64, w1[1] as f64, w1[2] as f64]);
+                let d2 = cp.signed_dist_f64([w2[0] as f64, w2[1] as f64, w2[2] as f64]);
+                if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 {
+                    return Ok(());
+                }
+                if d0 < 0.0 || d1 < 0.0 || d2 < 0.0 {
+                    let (n_w, wtris) = clip_world_triangle_plane(w0, w1, w2, cp);
+                    for &(wa, wb, wc) in wtris.iter().take(n_w) {
+                        match persp {
+                            None => {
+                                let proj_w = |w: [f64; 3]| -> [f32; 3] {
+                                    let dx = w[0] - ox_w;
+                                    let dy = w[1] - oy_w;
+                                    let dz = w[2] - oz_w;
+                                    [
+                                        (ortho_hw
+                                            + dx * ortho_m[0]
+                                            + dy * ortho_m[1]
+                                            + dz * ortho_m[2])
+                                            as f32,
+                                        (ortho_hh
+                                            + dx * ortho_m[3]
+                                            + dy * ortho_m[4]
+                                            + dz * ortho_m[5])
+                                            as f32,
+                                        (dx * ortho_m[6] + dy * ortho_m[7] + dz * ortho_m[8])
+                                            as f32,
+                                    ]
+                                };
+                                emit_screen_clipped_tri(
+                                    proj_w(wa),
+                                    proj_w(wb),
+                                    proj_w(wc),
+                                    orig_u32,
+                                    local_counts,
+                                    local_entries,
+                                    local_clipped,
+                                )?;
+                            }
+                            Some(pp) => {
+                                let to_cam_w = |w: [f64; 3]| -> Vec3 {
+                                    let dx = w[0] - ox_w;
+                                    let dy = w[1] - oy_w;
+                                    let dz = w[2] - oz_w;
+                                    Vec3::new(
+                                        (dx * persp_m[0] + dy * persp_m[1] + dz * persp_m[2])
+                                            as f32,
+                                        (dx * persp_m[3] + dy * persp_m[4] + dz * persp_m[5])
+                                            as f32,
+                                        (dx * persp_m[6] + dy * persp_m[7] + dz * persp_m[8])
+                                            as f32,
+                                    )
+                                };
+                                let ca = to_cam_w(wa);
+                                let cb = to_cam_w(wb);
+                                let cc = to_cam_w(wc);
+                                if ca.z < pp.near && cb.z < pp.near && cc.z < pp.near {
+                                    continue;
+                                }
+                                let (n_near, ntris) =
+                                    if ca.z >= pp.near && cb.z >= pp.near && cc.z >= pp.near {
+                                        let z0 = Vec3::new(0.0, 0.0, 0.0);
+                                        (1, [(ca, cb, cc), (z0, z0, z0)])
+                                    } else {
+                                        clip_near_plane(ca, cb, cc, pp.near)
+                                    };
+                                for &(a, b, c) in ntris.iter().take(n_near) {
+                                    let inv0 = 1.0 / a.z;
+                                    let inv1 = 1.0 / b.z;
+                                    let inv2 = 1.0 / c.z;
+                                    if !inv0.is_finite() || !inv1.is_finite() || !inv2.is_finite() {
+                                        continue;
+                                    }
+                                    let p0 = [
+                                        pp.half_w + (a.x * inv0) * pp.fx,
+                                        pp.half_h - (a.y * inv0) * pp.fy,
+                                        -inv0,
+                                    ];
+                                    let p1 = [
+                                        pp.half_w + (b.x * inv1) * pp.fx,
+                                        pp.half_h - (b.y * inv1) * pp.fy,
+                                        -inv1,
+                                    ];
+                                    let p2 = [
+                                        pp.half_w + (c.x * inv2) * pp.fx,
+                                        pp.half_h - (c.y * inv2) * pp.fy,
+                                        -inv2,
+                                    ];
+                                    emit_screen_clipped_tri(
+                                        p0,
+                                        p1,
+                                        p2,
+                                        orig_u32,
+                                        local_counts,
+                                        local_entries,
+                                        local_clipped,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             match persp {
                 None => {
                     let p0 = proj_verts[i0 as usize];
@@ -1002,7 +1669,15 @@ impl PreparedView {
                         let (nc, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
                         for &(a, b, c) in gtris.iter().take(nc) {
                             let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                                a[0], a[1], b[0], b[1], c[0], c[1], rw_i, rh_i, is_rgss4,
+                                a[0],
+                                a[1],
+                                b[0],
+                                b[1],
+                                c[0],
+                                c[1],
+                                rw_i,
+                                rh_i,
+                                is_rgss4,
                                 opts.backface_culling,
                             ) else {
                                 continue;
@@ -1027,7 +1702,15 @@ impl PreparedView {
                         return Ok(());
                     }
                     let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                        p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                        p0[0],
+                        p0[1],
+                        p1[0],
+                        p1[1],
+                        p2[0],
+                        p2[1],
+                        rw_i,
+                        rh_i,
+                        is_rgss4,
                         opts.backface_culling,
                     ) else {
                         return Ok(());
@@ -1076,7 +1759,15 @@ impl PreparedView {
                             let (nc, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
                             for &(a, b, c) in gtris.iter().take(nc) {
                                 let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                                    a[0], a[1], b[0], b[1], c[0], c[1], rw_i, rh_i, is_rgss4,
+                                    a[0],
+                                    a[1],
+                                    b[0],
+                                    b[1],
+                                    c[0],
+                                    c[1],
+                                    rw_i,
+                                    rh_i,
+                                    is_rgss4,
                                     opts.backface_culling,
                                 ) else {
                                     continue;
@@ -1101,7 +1792,15 @@ impl PreparedView {
                             return Ok(());
                         }
                         let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                            p0[0],
+                            p0[1],
+                            p1[0],
+                            p1[1],
+                            p2[0],
+                            p2[1],
+                            rw_i,
+                            rh_i,
+                            is_rgss4,
                             opts.backface_culling,
                         ) else {
                             return Ok(());
@@ -1148,8 +1847,16 @@ impl PreparedView {
                                 let (ng, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
                                 for &(ga, gb, gc) in gtris.iter().take(ng) {
                                     let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                                        ga[0], ga[1], gb[0], gb[1], gc[0], gc[1], rw_i, rh_i,
-                                        is_rgss4, opts.backface_culling,
+                                        ga[0],
+                                        ga[1],
+                                        gb[0],
+                                        gb[1],
+                                        gc[0],
+                                        gc[1],
+                                        rw_i,
+                                        rh_i,
+                                        is_rgss4,
+                                        opts.backface_culling,
                                     ) else {
                                         continue;
                                     };
@@ -1172,7 +1879,15 @@ impl PreparedView {
                                 }
                             } else {
                                 let Some((min_y, max_y)) = quick_quant_area_and_bbox(
-                                    p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                                    p0[0],
+                                    p0[1],
+                                    p1[0],
+                                    p1[1],
+                                    p2[0],
+                                    p2[1],
+                                    rw_i,
+                                    rh_i,
+                                    is_rgss4,
                                     opts.backface_culling,
                                 ) else {
                                     continue;
@@ -1209,36 +1924,37 @@ impl PreparedView {
             let m_len = vis_m.len();
             let t_threads = intra_view_threads(allow_parallel, m_len, 256).min(max_threads.max(1));
 
-            let bin_meshlet_slice = |slice: &[u32]| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
-                let mut local_counts = vec![0usize; num_bands];
-                let mut local_entries = Vec::with_capacity((slice.len() * 64).min(1_048_576));
-                let mut local_clipped = Vec::new();
-                for &m_idx in slice {
-                    let m = &mi.meshlets[m_idx as usize];
-                    let start = m.tri_start as usize;
-                    let end = start + m.tri_count as usize;
-                    if mi.tri_order.is_empty() {
-                        for tri_idx in start..end {
-                            process_triangle(
-                                tri_idx,
-                                &mut local_counts,
-                                &mut local_entries,
-                                &mut local_clipped,
-                            )?;
-                        }
-                    } else {
-                        for &tri_idx in &mi.tri_order[start..end] {
-                            process_triangle(
-                                tri_idx as usize,
-                                &mut local_counts,
-                                &mut local_entries,
-                                &mut local_clipped,
-                            )?;
+            let bin_meshlet_slice =
+                |slice: &[u32]| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
+                    let mut local_counts = vec![0usize; num_bands];
+                    let mut local_entries = Vec::with_capacity((slice.len() * 64).min(1_048_576));
+                    let mut local_clipped = Vec::new();
+                    for &m_idx in slice {
+                        let m = &mi.meshlets[m_idx as usize];
+                        let start = m.tri_start as usize;
+                        let end = start + m.tri_count as usize;
+                        if mi.tri_order.is_empty() {
+                            for tri_idx in start..end {
+                                process_triangle(
+                                    tri_idx,
+                                    &mut local_counts,
+                                    &mut local_entries,
+                                    &mut local_clipped,
+                                )?;
+                            }
+                        } else {
+                            for &tri_idx in &mi.tri_order[start..end] {
+                                process_triangle(
+                                    tri_idx as usize,
+                                    &mut local_counts,
+                                    &mut local_entries,
+                                    &mut local_clipped,
+                                )?;
+                            }
                         }
                     }
-                }
-                Ok((local_counts, local_entries, local_clipped))
-            };
+                    Ok((local_counts, local_entries, local_clipped))
+                };
 
             if t_threads <= 1 {
                 let (lc, le, lclip) = bin_meshlet_slice(vis_m)?;
@@ -1306,27 +2022,31 @@ impl PreparedView {
             }
         } else {
             let t_len = scene.indices.len();
-            let t_threads = intra_view_threads(allow_parallel, t_len, 32_768).min(max_threads.max(1));
+            let t_threads =
+                intra_view_threads(allow_parallel, t_len, 32_768).min(max_threads.max(1));
 
-            let bin_range = |start: usize, end: usize| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
-                let mut local_counts = vec![0usize; num_bands];
-                let est_cap = if opts.backface_culling {
-                    (end - start) / 2
-                } else {
-                    end - start
+            let bin_range =
+                |start: usize,
+                 end: usize|
+                 -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
+                    let mut local_counts = vec![0usize; num_bands];
+                    let est_cap = if opts.backface_culling {
+                        (end - start) / 2
+                    } else {
+                        end - start
+                    };
+                    let mut local_entries = Vec::with_capacity(est_cap.min(1_048_576));
+                    let mut local_clipped = Vec::new();
+                    for tri_idx in start..end {
+                        process_triangle(
+                            tri_idx,
+                            &mut local_counts,
+                            &mut local_entries,
+                            &mut local_clipped,
+                        )?;
+                    }
+                    Ok((local_counts, local_entries, local_clipped))
                 };
-                let mut local_entries = Vec::with_capacity(est_cap.min(1_048_576));
-                let mut local_clipped = Vec::new();
-                for tri_idx in start..end {
-                    process_triangle(
-                        tri_idx,
-                        &mut local_counts,
-                        &mut local_entries,
-                        &mut local_clipped,
-                    )?;
-                }
-                Ok((local_counts, local_entries, local_clipped))
-            };
 
             if t_threads <= 1 {
                 let (lc, le, lclip) = bin_range(0, t_len)?;
@@ -1427,6 +2147,10 @@ impl PreparedView {
             backface_culling: opts.backface_culling,
             color_by_part: opts.color_by_part,
             base_color: opts.base_color,
+            base_color_override: opts.base_color_override,
+            has_part_colors,
+            light: resolved_light,
+            clip_plane,
             proj_verts,
             persp,
             clipped_tris,
@@ -1438,25 +2162,35 @@ impl PreparedView {
     }
 
     #[inline(always)]
-    fn lookup_part_cached(&self, tri_idx: usize, part_cursor: &mut usize) -> u32 {
-        if !self.color_by_part || self.part_ends.is_empty() {
-            return 0;
+    fn lookup_part_cached(
+        &self,
+        tri_idx: usize,
+        part_cursor: &mut usize,
+    ) -> (u32, Option<[u8; 3]>) {
+        if (!self.color_by_part && !self.has_part_colors) || self.part_ends.is_empty() {
+            return (0, None);
         }
         if self.part_ends.len() == 1 {
-            return self.part_ends[0].1;
+            return (self.part_ends[0].1, self.part_ends[0].2);
         }
         let pos = *part_cursor;
         if pos < self.part_ends.len() {
-            let start = if pos == 0 { 0 } else { self.part_ends[pos - 1].0 };
+            let start = if pos == 0 {
+                0
+            } else {
+                self.part_ends[pos - 1].0
+            };
             if tri_idx >= start && tri_idx < self.part_ends[pos].0 {
-                return self.part_ends[pos].1;
+                return (self.part_ends[pos].1, self.part_ends[pos].2);
             }
         }
-        let new_pos = self.part_ends.partition_point(|&(end, _)| end <= tri_idx);
+        let new_pos = self
+            .part_ends
+            .partition_point(|&(end, _, _)| end <= tri_idx);
         *part_cursor = new_pos;
         self.part_ends
             .get(new_pos)
-            .map_or(0, |&(_, part_idx)| part_idx)
+            .map_or((0, None), |&(_, part_idx, col)| (part_idx, col))
     }
 
     /// Deferred Visibility Buffer shader: evaluated ONLY for triangles that survive Z-test
@@ -1465,11 +2199,17 @@ impl PreparedView {
     fn shade_vis_id(&self, scene: &Scene, vis_id: u32, part_cursor: &mut usize) -> u32 {
         let tri_idx = vis_id as usize;
         let [i0, i1, i2] = scene.indices[tri_idx];
-        let base = part_color(
-            self.lookup_part_cached(tri_idx, part_cursor),
+        let (part_idx, part_col) = self.lookup_part_cached(tri_idx, part_cursor);
+        let base = resolve_tri_color(
+            scene,
+            tri_idx,
+            part_idx,
+            part_col,
             self.color_by_part,
             self.base_color,
+            self.base_color_override,
         );
+        let cp_ref = self.clip_plane.as_ref();
         let shaded = match self.persp {
             None => {
                 let p0 = self.proj_verts[i0 as usize];
@@ -1481,6 +2221,8 @@ impl PreparedView {
                     Vec3::new(p2[0], -p2[1], p2[2]),
                     base,
                     false,
+                    &self.light,
+                    cp_ref,
                 )
             }
             Some(_) => {
@@ -1493,6 +2235,8 @@ impl PreparedView {
                     Vec3::from_array(c2),
                     base,
                     true,
+                    &self.light,
+                    cp_ref,
                 )
             }
         };
@@ -1609,7 +2353,11 @@ impl PreparedView {
         if self.persp.is_some() {
             if z_raw < 0.0 {
                 let lin = -1.0 / z_raw;
-                if lin.is_finite() { lin } else { f32::INFINITY }
+                if lin.is_finite() {
+                    lin
+                } else {
+                    f32::INFINITY
+                }
             } else {
                 f32::INFINITY
             }
@@ -1688,7 +2436,9 @@ impl PreparedView {
         let out_w = (self.width - out_x0).min(self.tile_out);
         let tx_u16 = tx as u16;
 
-        let has_wide = wide_spans.iter().any(|&(_, w0, w1)| tx_u16 >= w0 && tx_u16 <= w1);
+        let has_wide = wide_spans
+            .iter()
+            .any(|&(_, w0, w1)| tx_u16 >= w0 && tx_u16 <= w1);
         if small_tris.is_empty() && !has_wide {
             if let Some(ref grid) = self.grid {
                 grid.fill_rect_in_band(
@@ -1791,17 +2541,30 @@ impl PreparedView {
                             } else {
                                 self.bg_packed
                             };
-                            let c0 = if v0 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v0) };
-                            let c1 = if v1 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v1) };
-                            let c2 = if v2 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v2) };
-                            let c3 = if v3 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v3) };
+                            let c0 = if v0 == VIS_EMPTY {
+                                bg
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, v0)
+                            };
+                            let c1 = if v1 == VIS_EMPTY {
+                                bg
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, v1)
+                            };
+                            let c2 = if v2 == VIS_EMPTY {
+                                bg
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, v2)
+                            };
+                            let c3 = if v3 == VIS_EMPTY {
+                                bg
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, v3)
+                            };
 
-                            band_rgb[di] = (((c0 & 0xFF)
-                                + (c1 & 0xFF)
-                                + (c2 & 0xFF)
-                                + (c3 & 0xFF)
-                                + 2)
-                                >> 2) as u8;
+                            band_rgb[di] =
+                                (((c0 & 0xFF) + (c1 & 0xFF) + (c2 & 0xFF) + (c3 & 0xFF) + 2) >> 2)
+                                    as u8;
                             band_rgb[di + 1] = ((((c0 >> 8) & 0xFF)
                                 + ((c1 >> 8) & 0xFF)
                                 + ((c2 >> 8) & 0xFF)
@@ -2305,14 +3068,7 @@ impl PreparedView {
 }
 
 #[inline]
-fn fill_rect_bg(
-    band_rgb: &mut [u8],
-    stride_px: usize,
-    x0: usize,
-    w: usize,
-    h: usize,
-    bg: [u8; 3],
-) {
+fn fill_rect_bg(band_rgb: &mut [u8], stride_px: usize, x0: usize, w: usize, h: usize, bg: [u8; 3]) {
     for ly in 0..h {
         let start = (ly * stride_px + x0) * 3;
         let row = &mut band_rgb[start..start + w * 3];
@@ -2325,13 +3081,7 @@ fn fill_rect_bg(
 }
 
 #[inline]
-fn fill_rect_z_inf(
-    band_z: &mut [f32],
-    stride_px: usize,
-    x0: usize,
-    w: usize,
-    h: usize,
-) {
+fn fill_rect_z_inf(band_z: &mut [f32], stride_px: usize, x0: usize, w: usize, h: usize) {
     for ly in 0..h {
         let start = ly * stride_px + x0;
         band_z[start..start + w].fill(f32::INFINITY);
@@ -2450,7 +3200,11 @@ pub(crate) fn apply_cad_cavity_band(
             let atten = 1.0 - t * t;
             if curv > valley_thresh {
                 let sky_bias = if has_vertical {
-                    if dm > dp { 1.12 } else { 0.88 }
+                    if dm > dp {
+                        1.12
+                    } else {
+                        0.88
+                    }
                 } else {
                     1.0
                 };
@@ -2458,7 +3212,11 @@ pub(crate) fn apply_cad_cavity_band(
                     fmin((curv - valley_thresh) * valley_gain, 1.0) * atten * weight * sky_bias;
             } else if curv < -ridge_thresh {
                 let sky_bias = if has_vertical {
-                    if dm < dp { 1.12 } else { 0.90 }
+                    if dm < dp {
+                        1.12
+                    } else {
+                        0.90
+                    }
                 } else {
                     1.0
                 };
@@ -2496,20 +3254,140 @@ pub(crate) fn apply_cad_cavity_band(
             let mut valley = 0.0f32;
             let mut ridge = 0.0f32;
 
-            pair_contrib(zc, cur_row[x + 2], cur_row[x - 2], 2.0, false, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+            pair_contrib(
+                zc,
+                cur_row[x + 2],
+                cur_row[x - 2],
+                2.0,
+                false,
+                persp_px,
+                MAX_DZ_INNER,
+                0.03,
+                1.25,
+                0.04,
+                0.90,
+                W_INNER,
+                &mut valley,
+                &mut ridge,
+            );
             if let (Some(rp2), Some(rm2)) = (row_p2, row_m2) {
-                pair_contrib(zc, rp2[x], rm2[x], 2.0, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp2[x + 2], rm2[x - 2], 2.828_427_1, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp2[x - 2], rm2[x + 2], 2.828_427_1, true, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(
+                    zc,
+                    rp2[x],
+                    rm2[x],
+                    2.0,
+                    true,
+                    persp_px,
+                    MAX_DZ_INNER,
+                    0.03,
+                    1.25,
+                    0.04,
+                    0.90,
+                    W_INNER,
+                    &mut valley,
+                    &mut ridge,
+                );
+                pair_contrib(
+                    zc,
+                    rp2[x + 2],
+                    rm2[x - 2],
+                    2.828_427_1,
+                    true,
+                    persp_px,
+                    MAX_DZ_INNER,
+                    0.03,
+                    1.25,
+                    0.04,
+                    0.90,
+                    W_INNER,
+                    &mut valley,
+                    &mut ridge,
+                );
+                pair_contrib(
+                    zc,
+                    rp2[x - 2],
+                    rm2[x + 2],
+                    2.828_427_1,
+                    true,
+                    persp_px,
+                    MAX_DZ_INNER,
+                    0.03,
+                    1.25,
+                    0.04,
+                    0.90,
+                    W_INNER,
+                    &mut valley,
+                    &mut ridge,
+                );
             }
 
-            pair_contrib(zc, cur_row[x + 5], cur_row[x - 5], 5.0, false, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+            pair_contrib(
+                zc,
+                cur_row[x + 5],
+                cur_row[x - 5],
+                5.0,
+                false,
+                persp_px,
+                MAX_DZ_OUTER,
+                0.025,
+                1.15,
+                0.04,
+                0.70,
+                W_OUTER,
+                &mut valley,
+                &mut ridge,
+            );
             if let (Some(rp5), Some(rm5)) = (row_p5, row_m5) {
-                pair_contrib(zc, rp5[x], rm5[x], 5.0, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(
+                    zc,
+                    rp5[x],
+                    rm5[x],
+                    5.0,
+                    true,
+                    persp_px,
+                    MAX_DZ_OUTER,
+                    0.025,
+                    1.15,
+                    0.04,
+                    0.70,
+                    W_OUTER,
+                    &mut valley,
+                    &mut ridge,
+                );
             }
             if let (Some(rp4), Some(rm4)) = (row_p4, row_m4) {
-                pair_contrib(zc, rp4[x + 4], rm4[x - 4], 5.656_854_2, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp4[x - 4], rm4[x + 4], 5.656_854_2, true, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(
+                    zc,
+                    rp4[x + 4],
+                    rm4[x - 4],
+                    5.656_854_2,
+                    true,
+                    persp_px,
+                    MAX_DZ_OUTER,
+                    0.025,
+                    1.15,
+                    0.04,
+                    0.70,
+                    W_OUTER,
+                    &mut valley,
+                    &mut ridge,
+                );
+                pair_contrib(
+                    zc,
+                    rp4[x - 4],
+                    rm4[x + 4],
+                    5.656_854_2,
+                    true,
+                    persp_px,
+                    MAX_DZ_OUTER,
+                    0.025,
+                    1.15,
+                    0.04,
+                    0.70,
+                    W_OUTER,
+                    &mut valley,
+                    &mut ridge,
+                );
             }
 
             if valley > 1e-4 || ridge > 1e-4 {
@@ -2545,12 +3423,42 @@ pub(crate) fn apply_cad_cavity_band(
                 for &(dx, dy, r_px, has_v) in &INNER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, has_v, persp_px, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                    pair_contrib(
+                        zc,
+                        zp,
+                        zm,
+                        r_px,
+                        has_v,
+                        persp_px,
+                        MAX_DZ_INNER,
+                        0.03,
+                        1.25,
+                        0.04,
+                        0.90,
+                        W_INNER,
+                        &mut valley,
+                        &mut ridge,
+                    );
                 }
                 for &(dx, dy, r_px, has_v) in &OUTER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, has_v, persp_px, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                    pair_contrib(
+                        zc,
+                        zp,
+                        zm,
+                        r_px,
+                        has_v,
+                        persp_px,
+                        MAX_DZ_OUTER,
+                        0.025,
+                        1.15,
+                        0.04,
+                        0.70,
+                        W_OUTER,
+                        &mut valley,
+                        &mut ridge,
+                    );
                 }
                 if valley > 1e-4 || ridge > 1e-4 {
                     let ao = 1.0 - 0.34 * fmin(valley, 1.0);
@@ -2558,8 +3466,10 @@ pub(crate) fn apply_cad_cavity_band(
                     let mul = ao * boost;
                     let di = (row_px + x) * 3;
                     cur_rgb[di] = fmin(fmax(cur_rgb[di] as f32 * mul + 0.5, 0.0), 255.0) as u8;
-                    cur_rgb[di + 1] = fmin(fmax(cur_rgb[di + 1] as f32 * mul + 0.5, 0.0), 255.0) as u8;
-                    cur_rgb[di + 2] = fmin(fmax(cur_rgb[di + 2] as f32 * mul + 0.5, 0.0), 255.0) as u8;
+                    cur_rgb[di + 1] =
+                        fmin(fmax(cur_rgb[di + 1] as f32 * mul + 0.5, 0.0), 255.0) as u8;
+                    cur_rgb[di + 2] =
+                        fmin(fmax(cur_rgb[di + 2] as f32 * mul + 0.5, 0.0), 255.0) as u8;
                 }
             }
         }
@@ -2576,6 +3486,10 @@ pub(crate) fn validate_scene_and_opts(scene: &Scene, opts: &RenderOptions) -> Re
             "padding must be finite in 0.0..=10.0, got {}",
             opts.padding
         ));
+    }
+    opts.light.validate()?;
+    if let Some(ref cp) = opts.clip_plane {
+        cp.validate()?;
     }
     Ok(())
 }
@@ -2597,7 +3511,13 @@ pub fn render_single_camera(
 ) -> Result<Vec<u8>, String> {
     validate_scene_and_opts(scene, opts)?;
     let resolved = camera.resolve(&scene.aabb, opts.padding, opts.width, opts.height)?;
-    render_resolved_to_png(scene, &resolved, opts, true, should_use_bvh4(scene, opts, 1))
+    render_resolved_to_png(
+        scene,
+        &resolved,
+        opts,
+        true,
+        should_use_bvh4(scene, opts, 1),
+    )
 }
 
 fn render_resolved_to_png(
@@ -2940,7 +3860,7 @@ fn render_resolved_batch(
         }
     }
     let mut out = Vec::with_capacity(items.len());
-    for ((name, _), png_opt) in items.iter().zip(ordered.into_iter()) {
+    for ((name, _), png_opt) in items.iter().zip(ordered) {
         out.push((
             name.clone(),
             png_opt.ok_or_else(|| "Missing rendered view in batch".to_string())?,
@@ -3174,23 +4094,65 @@ pub fn render_blueprint_sheet(
                 if show_labels && pw >= 64 && ph >= 48 {
                     if pw > lw + 20 {
                         draw_badge_in_band(
-                            &mut band_buf, total_w, y, bh, left_label, 10, 10,
-                            4, pw.saturating_sub(4), title_size, FontWeight::Bold, 8, 4,
-                            label_color, badge_bg, 225, badge_border,
+                            &mut band_buf,
+                            total_w,
+                            y,
+                            bh,
+                            left_label,
+                            10,
+                            10,
+                            4,
+                            pw.saturating_sub(4),
+                            title_size,
+                            FontWeight::Bold,
+                            8,
+                            4,
+                            label_color,
+                            badge_bg,
+                            225,
+                            badge_border,
                         );
                     }
                     if pw > rw_badge + 20 {
                         draw_badge_in_band(
-                            &mut band_buf, total_w, y, bh, right_label, pw + 10, 10,
-                            pw + 4, total_w.saturating_sub(4), title_size, FontWeight::Bold, 8, 4,
-                            label_color, badge_bg, 225, badge_border,
+                            &mut band_buf,
+                            total_w,
+                            y,
+                            bh,
+                            right_label,
+                            pw + 10,
+                            10,
+                            pw + 4,
+                            total_w.saturating_sub(4),
+                            title_size,
+                            FontWeight::Bold,
+                            8,
+                            4,
+                            label_color,
+                            badge_bg,
+                            225,
+                            badge_border,
                         );
                     }
                     if show_dims_footer {
                         draw_badge_in_band(
-                            &mut band_buf, total_w, y, bh, &dims_text, 10, dim_y,
-                            4, pw.saturating_sub(4), footer_size, FontWeight::Bold, 8, 4,
-                            label_color, badge_bg, 230, badge_border,
+                            &mut band_buf,
+                            total_w,
+                            y,
+                            bh,
+                            &dims_text,
+                            10,
+                            dim_y,
+                            4,
+                            pw.saturating_sub(4),
+                            footer_size,
+                            FontWeight::Bold,
+                            8,
+                            4,
+                            label_color,
+                            badge_bg,
+                            230,
+                            badge_border,
                         );
                     }
                 }
@@ -3270,18 +4232,39 @@ pub fn render_blueprint_sheet(
                     None
                 };
                 apply_cad_cavity_band(
-                    &mut rgb_ring[cur_rgb_s], total_w, 0, pw, prev_z, &z_ring[cur_z_s],
-                    out_h, next_z, left_fy,
+                    &mut rgb_ring[cur_rgb_s],
+                    total_w,
+                    0,
+                    pw,
+                    prev_z,
+                    &z_ring[cur_z_s],
+                    out_h,
+                    next_z,
+                    left_fy,
                 );
                 apply_cad_cavity_band(
-                    &mut rgb_ring[cur_rgb_s], total_w, pw, total_w, prev_z, &z_ring[cur_z_s],
-                    out_h, next_z, right_fy,
+                    &mut rgb_ring[cur_rgb_s],
+                    total_w,
+                    pw,
+                    total_w,
+                    prev_z,
+                    &z_ring[cur_z_s],
+                    out_h,
+                    next_z,
+                    right_fy,
                 );
             }
 
             let band_rgb = &mut rgb_ring[cur_rgb_s];
             if let Some(grid_l) = left_grid {
-                grid_l.draw_labels_in_band(band_rgb, total_w, 0, local_y0, out_h, reserve_bottom_left);
+                grid_l.draw_labels_in_band(
+                    band_rgb,
+                    total_w,
+                    0,
+                    local_y0,
+                    out_h,
+                    reserve_bottom_left,
+                );
             }
             if let Some(grid_r) = right_grid {
                 grid_r.draw_labels_in_band(band_rgb, total_w, pw, local_y0, out_h, 0);
@@ -3301,23 +4284,65 @@ pub fn render_blueprint_sheet(
             if show_labels && pw >= 64 && ph >= 48 {
                 if pw > lw + 20 {
                     draw_badge_in_band(
-                        band_rgb, total_w, local_y0, out_h, left_label, 10, 10,
-                        4, pw.saturating_sub(4), title_size, FontWeight::Bold, 8, 4,
-                        label_color, badge_bg, 225, badge_border,
+                        band_rgb,
+                        total_w,
+                        local_y0,
+                        out_h,
+                        left_label,
+                        10,
+                        10,
+                        4,
+                        pw.saturating_sub(4),
+                        title_size,
+                        FontWeight::Bold,
+                        8,
+                        4,
+                        label_color,
+                        badge_bg,
+                        225,
+                        badge_border,
                     );
                 }
                 if pw > rw_badge + 20 {
                     draw_badge_in_band(
-                        band_rgb, total_w, local_y0, out_h, right_label, pw + 10, 10,
-                        pw + 4, total_w.saturating_sub(4), title_size, FontWeight::Bold, 8, 4,
-                        label_color, badge_bg, 225, badge_border,
+                        band_rgb,
+                        total_w,
+                        local_y0,
+                        out_h,
+                        right_label,
+                        pw + 10,
+                        10,
+                        pw + 4,
+                        total_w.saturating_sub(4),
+                        title_size,
+                        FontWeight::Bold,
+                        8,
+                        4,
+                        label_color,
+                        badge_bg,
+                        225,
+                        badge_border,
                     );
                 }
                 if show_dims_footer {
                     draw_badge_in_band(
-                        band_rgb, total_w, local_y0, out_h, &dims_text, 10, dim_y,
-                        4, pw.saturating_sub(4), footer_size, FontWeight::Bold, 8, 4,
-                        label_color, badge_bg, 230, badge_border,
+                        band_rgb,
+                        total_w,
+                        local_y0,
+                        out_h,
+                        &dims_text,
+                        10,
+                        dim_y,
+                        4,
+                        pw.saturating_sub(4),
+                        footer_size,
+                        FontWeight::Bold,
+                        8,
+                        4,
+                        label_color,
+                        badge_bg,
+                        230,
+                        badge_border,
                     );
                 }
             }
@@ -3343,7 +4368,14 @@ pub fn render_blueprint_sheet(
                         None
                     };
                     left.rasterize_active_band(
-                        scene, band, &active_left, &mut rgb_ring[rgb_s], bz_l, total_w, 0, &mut scratch_left,
+                        scene,
+                        band,
+                        &active_left,
+                        &mut rgb_ring[rgb_s],
+                        bz_l,
+                        total_w,
+                        0,
+                        &mut scratch_left,
                     );
                     let bz_r = if opts.cavity {
                         Some(z_ring[z_s].as_mut_slice())
@@ -3351,7 +4383,14 @@ pub fn render_blueprint_sheet(
                         None
                     };
                     right.rasterize_active_band(
-                        scene, band, &active_right, &mut rgb_ring[rgb_s], bz_r, total_w, pw, &mut scratch_right,
+                        scene,
+                        band,
+                        &active_right,
+                        &mut rgb_ring[rgb_s],
+                        bz_r,
+                        total_w,
+                        pw,
+                        &mut scratch_right,
                     );
                 }
                 PairBackend::Bvh4 { bvh, left, right } => {
@@ -3361,8 +4400,16 @@ pub fn render_blueprint_sheet(
                         None
                     };
                     left.trace_window_into_stride(
-                        scene, bvh, opts, local_y0, out_h, avail_threads,
-                        &mut rgb_ring[rgb_s], bz_l, total_w, 0,
+                        scene,
+                        bvh,
+                        opts,
+                        local_y0,
+                        out_h,
+                        avail_threads,
+                        &mut rgb_ring[rgb_s],
+                        bz_l,
+                        total_w,
+                        0,
                     );
                     let bz_r = if opts.cavity {
                         Some(z_ring[z_s].as_mut_slice())
@@ -3370,18 +4417,40 @@ pub fn render_blueprint_sheet(
                         None
                     };
                     right.trace_window_into_stride(
-                        scene, bvh, opts, local_y0, out_h, avail_threads,
-                        &mut rgb_ring[rgb_s], bz_r, total_w, pw,
+                        scene,
+                        bvh,
+                        opts,
+                        local_y0,
+                        out_h,
+                        avail_threads,
+                        &mut rgb_ring[rgb_s],
+                        bz_r,
+                        total_w,
+                        pw,
                     );
                 }
             }
             h_ring[z_s] = out_h;
 
             if !opts.cavity {
-                flush_pair_band(&mut encoder, &mut rgb_ring, &z_ring, &h_ring, band, false, false)?;
+                flush_pair_band(
+                    &mut encoder,
+                    &mut rgb_ring,
+                    &z_ring,
+                    &h_ring,
+                    band,
+                    false,
+                    false,
+                )?;
             } else if band >= 1 {
                 flush_pair_band(
-                    &mut encoder, &mut rgb_ring, &z_ring, &h_ring, band - 1, band >= 2, true,
+                    &mut encoder,
+                    &mut rgb_ring,
+                    &z_ring,
+                    &h_ring,
+                    band - 1,
+                    band >= 2,
+                    true,
                 )?;
             }
         }
@@ -3389,7 +4458,13 @@ pub fn render_blueprint_sheet(
         if opts.cavity && stream_num_bands >= 1 {
             let last = stream_num_bands - 1;
             flush_pair_band(
-                &mut encoder, &mut rgb_ring, &z_ring, &h_ring, last, stream_num_bands >= 2, false,
+                &mut encoder,
+                &mut rgb_ring,
+                &z_ring,
+                &h_ring,
+                last,
+                stream_num_bands >= 2,
+                false,
             )?;
         }
     }

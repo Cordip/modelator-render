@@ -1,6 +1,6 @@
 # Промышленная фланцевая задвижка (Industrial Flanged Gate Valve)
 
-> **High-Poly · Энергетика / гидравлика** · [Скрипт генерации](../../../experiments/hard_surface_trio/flanged_gate_valve/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
+> **High-Poly · Энергетика / гидравлика** · [Скрипт генерации](../../../examples/high_poly/flanged_gate_valve/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
 
 Три цельные SubD-отливки (шарообразный корпус, крышка с арочным бугелем и проушинами сальника, 5-спицевый штурвал), два 8-болтовых фланца, шпильки с шестигранными гайками и резьбовой шпиндель.
 

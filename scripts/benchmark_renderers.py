@@ -128,12 +128,12 @@ def _load_scene_worker(scene_name: str):
         sc = mr.Scene.from_3mf(p)
         load_ms = (time.perf_counter() - t0) * 1000.0
     elif scene_name == "ultra_20m":
-        bin_path = REPO_ROOT / "experiments" / "miniatures" / "siege_dreadnought" / "siege_dreadnought_20m.bin"
+        bin_path = REPO_ROOT / "examples" / "high_poly" / "siege_dreadnought" / "siege_dreadnought_20m.bin"
         meta_path = bin_path.with_suffix(".meta.json")
         if not bin_path.exists() or not meta_path.exists():
             raise FileNotFoundError(
                 f"{bin_path} not built locally (generate with Blender script in "
-                "experiments/miniatures/siege_dreadnought/, or use --scenes sphere_10m for procedural 10M)"
+                "examples/high_poly/siege_dreadnought/, or use --scenes sphere_10m for procedural 10M)"
             )
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         expected_bytes = 12 * (int(meta["vertices"]) + int(meta["triangles"]))

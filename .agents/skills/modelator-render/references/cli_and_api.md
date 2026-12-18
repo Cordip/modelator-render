@@ -24,7 +24,9 @@ modelator-render inspect <file.3mf> [--z-fighting] [--plane-tol 0.15] [--angle-d
 modelator-render blueprint <file.3mf> --out <sheet.png> \
   [--panel-width 640] [--panel-height 640] [--padding 0.15] [--ssaa 1|2|4] \
   [--no-grid] [--no-labels] [--no-cavity] [--color-by-part | --no-color-by-part] \
-  [--cull] [--bg R,G,B] [--base-color R,G,B] [--backend auto|raster|bvh4]
+  [--cull] [--bg R,G,B] [--base-color R,G,B] \
+  [--light cad|top|front|dramatic|flat|x,y,z] [--light-world] \
+  [--clip x:0|y:10:flip|nx,ny,nz,offset] [--section-tint R,G,B] [--backend auto|raster|bvh4]
 ```
 
 ### `views`
@@ -33,7 +35,9 @@ modelator-render views <file.3mf> --out <dir> \
   [--views front,right,top,iso] [--prefix ""] [--width 800] [--height 800] \
   [--padding 0.15] [--ssaa 1|2|4] [--grid] [--no-cavity] \
   [--color-by-part | --no-color-by-part] [--cull] \
-  [--bg R,G,B] [--base-color R,G,B] [--backend auto|raster|bvh4]
+  [--bg R,G,B] [--base-color R,G,B] \
+  [--light cad|top|front|dramatic|flat|x,y,z] [--light-world] \
+  [--clip x:0|y:10:flip|nx,ny,nz,offset] [--section-tint R,G,B] [--backend auto|raster|bvh4]
 ```
 
 ### `camera`
@@ -45,7 +49,9 @@ modelator-render camera <file.3mf> --out <img.png> \
   [--preset iso] [--projection ortho|persp] [--fov 45] [--ortho-half-extent H] [--near 0] \
   [--width 800] [--height 800] [--padding 0.15] [--ssaa 1|2|4] \
   [--grid] [--no-cavity] [--color-by-part | --no-color-by-part] [--cull] \
-  [--bg R,G,B] [--base-color R,G,B] [--backend auto|raster|bvh4]
+  [--bg R,G,B] [--base-color R,G,B] \
+  [--light cad|top|front|dramatic|flat|x,y,z] [--light-world] \
+  [--clip x:0|y:10:flip|nx,ny,nz,offset] [--section-tint R,G,B] [--backend auto|raster|bvh4]
 ```
 
 ### `check`
@@ -63,14 +69,22 @@ When an agent is generating geometry in Python (`list`, `array.array`, `memoryvi
 from pathlib import Path
 import modelator_render as mr
 
-# 1) Multi-part assembly from vertices + triangles:
+# 1) Multi-part assembly with optional embedded 3MF colors:
 scene = mr.Scene.from_parts([
-    {"id": "base", "vertices": base_verts, "triangles": base_tris},
-    {"id": "arm",  "vertices": arm_verts,  "triangles": arm_tris},
+    {"id": "base", "vertices": base_verts, "triangles": base_tris, "color": (72, 130, 196)},
+    {"id": "arm",  "vertices": arm_verts,  "triangles": arm_tris,  "color": (220, 120, 72)},
 ])
 
-# 2) Blueprint 2x2 sheet with mm grid:
-scene.save_blueprint("/tmp/blueprint.png", panel_width=640, panel_height=640, ssaa=2)
+# 2) Blueprint 2x2 sheet with mm grid, custom lighting, and cross-section clip plane:
+scene.save_blueprint(
+    "/tmp/blueprint_section.png",
+    panel_width=640,
+    panel_height=640,
+    ssaa=2,
+    color_by_part=False,  # use embedded 3MF colors
+    light=mr.Light.preset("dramatic"),
+    clip_plane=mr.ClipPlane.axis("y", offset=0.0, section_tint=(210, 120, 105)),
+)
 
 # 3) Zoom into a joint bounding box:
 cam = mr.Camera.focus_box((-20, -15, 90), (20, 15, 120), azimuth_deg=35, elevation_deg=25, projection="orthographic")

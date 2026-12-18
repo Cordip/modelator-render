@@ -3,6 +3,9 @@ name = "modelator-render-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Pure Rust CPU 3MF & triangle mesh rasterizer, CAD grid, and Z-fighting detector"
 
 [lib]
@@ -15,4 +18,3 @@ quick-xml = "0.36"
 fdeflate = "0.3"
 crc32fast = "1.4"
 fast-float2 = "0.2"
-fontdue = "0.9"

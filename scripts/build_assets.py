@@ -24,7 +24,7 @@ from modelator_render import Camera, Scene, models, render_blueprint
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = REPO_ROOT / "assets"
-EXPERIMENTS_DIR = REPO_ROOT / "experiments"
+HIGH_POLY_EXAMPLES_DIR = REPO_ROOT / "examples" / "high_poly"
 
 LOW_POLY_BUILDERS = {
     "coffee_mug": lambda: Scene.from_parts(models.make_coffee_mug()),
@@ -37,33 +37,33 @@ LOW_POLY_BUILDERS = {
 HIGH_POLY_JOBS: list[tuple[str, Path, Path]] = [
     (
         "c_clamp",
-        EXPERIMENTS_DIR / "pilot_c_clamp" / "blender_bpy_v2" / "build_clamp.py",
-        EXPERIMENTS_DIR / "pilot_c_clamp" / "blender_bpy_v2" / "clamp_blender_v2.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "c_clamp" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "c_clamp" / "c_clamp.3mf",
     ),
     (
         "cinema_prime_lens",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "cinema_prime_lens" / "build_model.py",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "cinema_prime_lens" / "cinema_prime_lens.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "cinema_prime_lens" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "cinema_prime_lens" / "cinema_prime_lens.3mf",
     ),
     (
         "flanged_gate_valve",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "flanged_gate_valve" / "build_model.py",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "flanged_gate_valve" / "flanged_gate_valve.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "flanged_gate_valve" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "flanged_gate_valve" / "flanged_gate_valve.3mf",
     ),
     (
         "planetary_rover",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "planetary_rover" / "build_model.py",
-        EXPERIMENTS_DIR / "hard_surface_trio" / "planetary_rover" / "planetary_rover.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "planetary_rover" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "planetary_rover" / "planetary_rover.3mf",
     ),
     (
         "space_trooper",
-        EXPERIMENTS_DIR / "miniatures" / "space_trooper" / "build_model.py",
-        EXPERIMENTS_DIR / "miniatures" / "space_trooper" / "space_trooper.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "space_trooper" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "space_trooper" / "space_trooper.3mf",
     ),
     (
         "siege_dreadnought",
-        EXPERIMENTS_DIR / "miniatures" / "siege_dreadnought" / "build_model.py",
-        EXPERIMENTS_DIR / "miniatures" / "siege_dreadnought" / "siege_dreadnought.3mf",
+        HIGH_POLY_EXAMPLES_DIR / "siege_dreadnought" / "build_model.py",
+        HIGH_POLY_EXAMPLES_DIR / "siege_dreadnought" / "siege_dreadnought.3mf",
     ),
 ]
 
@@ -257,7 +257,9 @@ def refresh_previews(built_paths: list[Path]) -> None:
         asset_dir = model_path.parent
         scene = Scene.from_3mf(model_path)
 
-        bp = render_blueprint(scene, panel_width=512, panel_height=512, show_grid=True, ssaa=2, color_by_part=True)
+        bp = render_blueprint(
+            scene, panel_width=512, panel_height=512, show_grid=True, ssaa=2, color_by_part=True
+        )
         _atomic_write_bytes(asset_dir / "preview_blueprint.png", bp)
 
         bmin, bmax = scene.bounds
@@ -271,7 +273,9 @@ def refresh_previews(built_paths: list[Path]) -> None:
             cy + dist * math.cos(el) * math.sin(az),
             cz + dist * math.sin(el),
         )
-        cam = Camera.look_at(eye, (cx, cy, cz), projection="orthographic", ortho_half_extent=diag * scale_mult)
+        cam = Camera.look_at(
+            eye, (cx, cy, cz), projection="orthographic", ortho_half_extent=diag * scale_mult
+        )
         hero = scene.render_camera(cam, width=768, height=768, ssaa=4, color_by_part=True)
         _atomic_write_bytes(asset_dir / "preview_modelator.png", hero)
         print(f"[preview]   {slug:20s} -> updated preview_modelator.png & preview_blueprint.png")
@@ -280,8 +284,12 @@ def refresh_previews(built_paths: list[Path]) -> None:
 def main() -> None:
     all_names = set(LOW_POLY_BUILDERS) | {name for name, _, _ in HIGH_POLY_JOBS}
     parser = argparse.ArgumentParser(description="Build local .3mf assets for modelator.")
-    parser.add_argument("--low-poly", action="store_true", help="Build procedural low-poly .3mf assets (pure Python).")
-    parser.add_argument("--high-poly", action="store_true", help="Build SubD high-poly .3mf assets via Blender.")
+    parser.add_argument(
+        "--low-poly", action="store_true", help="Build procedural low-poly .3mf assets (pure Python)."
+    )
+    parser.add_argument(
+        "--high-poly", action="store_true", help="Build SubD high-poly .3mf assets via Blender."
+    )
     parser.add_argument("--all", action="store_true", help="Build both low-poly and high-poly assets.")
     parser.add_argument("--only", nargs="+", metavar="NAME", help="Build only the specified asset name(s).")
     parser.add_argument("--blender", type=str, default=None, help="Explicit path to Blender binary.")

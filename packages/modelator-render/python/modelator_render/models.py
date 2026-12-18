@@ -48,12 +48,18 @@ def make_box(
         [xmin, ymax, zmax],
     ]
     tris = [
-        [0, 2, 1], [0, 3, 2],  # bottom (-Z)
-        [4, 5, 6], [4, 6, 7],  # top (+Z)
-        [0, 1, 5], [0, 5, 4],  # front (-Y)
-        [2, 3, 7], [2, 7, 6],  # back (+Y)
-        [1, 2, 6], [1, 6, 5],  # right (+X)
-        [3, 0, 4], [3, 4, 7],  # left (-X)
+        [0, 2, 1],
+        [0, 3, 2],  # bottom (-Z)
+        [4, 5, 6],
+        [4, 6, 7],  # top (+Z)
+        [0, 1, 5],
+        [0, 5, 4],  # front (-Y)
+        [2, 3, 7],
+        [2, 7, 6],  # back (+Y)
+        [1, 2, 6],
+        [1, 6, 5],  # right (+X)
+        [3, 0, 4],
+        [3, 4, 7],  # left (-X)
     ]
     return verts, tris
 
@@ -249,22 +255,22 @@ def make_shovel(handle_length: float = 240.0) -> list[MeshData]:
     # Part 0: Tapered metal shovel blade (0..100 mm along Z) with a center-top joint vertex (0, ±7, 100)
     # Front contour in CCW order when viewed from -Y (outward normal = -Y):
     front_contour = [
-        (-22.0, -5.0, 0.0),    # 0 bottom tip left
-        (22.0, -5.0, 0.0),     # 1 bottom tip right
-        (62.0, -7.0, 32.0),    # 2 shoulder right
-        (56.0, -7.0, 100.0),   # 3 top right
-        (0.0, -7.0, 100.0),    # 4 top center (inside joint zone!)
+        (-22.0, -5.0, 0.0),  # 0 bottom tip left
+        (22.0, -5.0, 0.0),  # 1 bottom tip right
+        (62.0, -7.0, 32.0),  # 2 shoulder right
+        (56.0, -7.0, 100.0),  # 3 top right
+        (0.0, -7.0, 100.0),  # 4 top center (inside joint zone!)
         (-56.0, -7.0, 100.0),  # 5 top left
-        (-62.0, -7.0, 32.0),   # 6 shoulder left
+        (-62.0, -7.0, 32.0),  # 6 shoulder left
     ]
     back_contour = [
-        (-22.0, 5.0, 0.0),     # 7
-        (22.0, 5.0, 0.0),      # 8
-        (62.0, 8.0, 32.0),     # 9
-        (56.0, 8.0, 100.0),    # 10
-        (0.0, 8.0, 100.0),     # 11 top center (inside joint zone!)
-        (-56.0, 8.0, 100.0),   # 12
-        (-62.0, 8.0, 32.0),    # 13
+        (-22.0, 5.0, 0.0),  # 7
+        (22.0, 5.0, 0.0),  # 8
+        (62.0, 8.0, 32.0),  # 9
+        (56.0, 8.0, 100.0),  # 10
+        (0.0, 8.0, 100.0),  # 11 top center (inside joint zone!)
+        (-56.0, 8.0, 100.0),  # 12
+        (-62.0, 8.0, 32.0),  # 13
     ]
     n_c = len(front_contour)
     blade_v = [list(p) for p in front_contour] + [list(p) for p in back_contour]
@@ -302,14 +308,22 @@ def make_l_bracket() -> list[MeshData]:
     wall = make_box(0.0, 14.0, -35.0, 35.0, 12.0, 85.0)
     # Triangular stiffening gusset rib (Y in -5..5) with outward normals
     rib_v = [
-        [14.0, -5.0, 12.0], [74.0, -5.0, 12.0], [14.0, -5.0, 72.0],
-        [14.0, 5.0, 12.0], [74.0, 5.0, 12.0], [14.0, 5.0, 72.0],
+        [14.0, -5.0, 12.0],
+        [74.0, -5.0, 12.0],
+        [14.0, -5.0, 72.0],
+        [14.0, 5.0, 12.0],
+        [74.0, 5.0, 12.0],
+        [14.0, 5.0, 72.0],
     ]
     rib_t = [
-        [0, 1, 2], [3, 5, 4],
-        [0, 3, 4], [0, 4, 1],
-        [1, 4, 5], [1, 5, 2],
-        [2, 5, 3], [2, 3, 0],
+        [0, 1, 2],
+        [3, 5, 4],
+        [0, 3, 4],
+        [0, 4, 1],
+        [1, 4, 5],
+        [1, 5, 2],
+        [2, 5, 3],
+        [2, 3, 0],
     ]
     boss1 = make_cylinder(radius=9.0, zmin=12.0, zmax=18.0, cx=58.0, cy=-18.0, segments=20)
     boss2 = make_cylinder(radius=9.0, zmin=12.0, zmax=18.0, cx=58.0, cy=18.0, segments=20)
@@ -332,10 +346,10 @@ def make_coffee_mug(segments: int = 36) -> list[MeshData]:
     for i in range(segments):
         a = 2.0 * math.pi * i / segments
         ca, sa = math.cos(a), math.sin(a)
-        verts.append([r_out * ca, r_out * sa, 0.0])         # +0 outer bottom
-        verts.append([r_out * ca, r_out * sa, h])           # +1 outer top
-        verts.append([r_in * ca, r_in * sa, h])             # +2 inner top
-        verts.append([r_in * ca, r_in * sa, base_thick])    # +3 inner bottom
+        verts.append([r_out * ca, r_out * sa, 0.0])  # +0 outer bottom
+        verts.append([r_out * ca, r_out * sa, h])  # +1 outer top
+        verts.append([r_in * ca, r_in * sa, h])  # +2 inner top
+        verts.append([r_in * ca, r_in * sa, base_thick])  # +3 inner bottom
 
     for i in range(segments):
         nxt = (i + 1) % segments

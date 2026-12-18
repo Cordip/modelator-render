@@ -68,7 +68,7 @@ fn morton20(x: u32, y: u32, z: u32) -> u32 {
 }
 
 /// Fast 2-pass 10-bit LSD radix sort of `(morton20_key, tri_idx)` pairs.
-fn radix_sort_morton20(pairs: &mut Vec<(u32, u32)>) {
+fn radix_sort_morton20(pairs: &mut [(u32, u32)]) {
     let n = pairs.len();
     if n <= 64 {
         pairs.sort_unstable_by_key(|&(k, i)| (k, i));
@@ -447,7 +447,10 @@ impl MeshletIndex {
         }
 
         visible.sort_unstable();
-        (visible.into_iter().map(|(_, mi)| mi).collect(), surviving_tris)
+        (
+            visible.into_iter().map(|(_, mi)| mi).collect(),
+            surviving_tris,
+        )
     }
 
     /// Frustum + normal-cone cull all meshlets for a perspective view and sort visible meshlets
@@ -553,7 +556,10 @@ impl MeshletIndex {
         }
 
         visible.sort_unstable();
-        (visible.into_iter().map(|(_, mi)| mi).collect(), surviving_tris)
+        (
+            visible.into_iter().map(|(_, mi)| mi).collect(),
+            surviving_tris,
+        )
     }
 
     /// Build a compact bitset (1 bit per `VERT_BLOCK_SIZE = 1024` vertices) marking which vertex

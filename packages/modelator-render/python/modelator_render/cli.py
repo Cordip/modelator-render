@@ -16,9 +16,10 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
+from modelator_render import __version__
 from modelator_render.camera import ALL_VIEWS, BLUEPRINT_VIEWS, Camera
+from modelator_render.options import ClipPlane, Light
 from modelator_render.scene import Scene, _atomic_write_bytes
 
 DESCRIPTION = "Fast pure-CPU 3MF & mesh renderer for AI agents (Rust/PyO3, zero GPU/GUI deps)"
@@ -54,15 +55,20 @@ flags:
   --no-grid               Hide millimeter CAD coordinate grid
   --no-labels             Hide quadrant title and dimension badges
   --no-cavity             Disable screen-space CAD cavity shading
-  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1)
-  --no-color-by-part      Force single base color across all parts
+  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1 and no 3MF colors)
+  --no-color-by-part      Use embedded 3MF colors or single base color
   --cull                  Enable backface culling
-  --bg <R,G,B>            Background RGB 0..255 (default: 246,247,249)
-  --base-color <R,G,B>    Base material RGB 0..255 (default: 88,125,163)
+  --bg <R,G,B>            Background RGB 0..255 (default: 245,247,250)
+  --base-color <R,G,B>    Base material RGB 0..255 (overrides embedded 3MF colors)
+  --light <preset|x,y,z>  Lighting preset (cad|top|front|dramatic|flat) or key light vector
+  --light-world           Interpret custom --light x,y,z in world space (Z-up)
+  --clip <spec>           3D section cut: x:0, y:10:flip, z:-5, or nx,ny,nz,offset
+  --section-tint <R,G,B>  RGB tint for interior backfaces revealed by --clip
   --backend <mode>        auto | raster | bvh4 (default: auto)
-examples[2]:
+examples[3]:
   modelator-render blueprint assembly.3mf --out sheet.png
-  modelator-render blueprint assembly.3mf --out sheet_hi.png --panel-width 800 --panel-height 800 --ssaa 4""",
+  modelator-render blueprint assembly.3mf --out sheet_hi.png --panel-width 800 --panel-height 800 --ssaa 4
+  modelator-render blueprint assembly.3mf --out section.png --clip y:0 --light dramatic""",
     "views": """command: modelator-render views <file.3mf> --out <dir> [flags]
 description: Render named standard views (front, right, top, back, left, bottom, iso, iso_back)
 flags:
@@ -75,15 +81,19 @@ flags:
   --ssaa <1|2|4>          Anti-aliasing: 1=off, 2=RGSS-4, 4=4x4 (default: 2)
   --grid                  Overlay millimeter CAD grid on orthographic views
   --no-cavity             Disable screen-space CAD cavity shading
-  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1)
-  --no-color-by-part      Force single base color across all parts
+  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1 and no 3MF colors)
+  --no-color-by-part      Use embedded 3MF colors or single base color
   --cull                  Enable backface culling
   --bg <R,G,B>            Background RGB 0..255
   --base-color <R,G,B>    Base material RGB 0..255
+  --light <preset|x,y,z>  Lighting preset (cad|top|front|dramatic|flat) or key light vector
+  --light-world           Interpret custom --light x,y,z in world space (Z-up)
+  --clip <spec>           3D section cut: x:0, y:10:flip, z:-5, or nx,ny,nz,offset
+  --section-tint <R,G,B>  RGB tint for interior backfaces revealed by --clip
   --backend <mode>        auto | raster | bvh4 (default: auto)
 examples[2]:
   modelator-render views model.3mf --out renders/
-  modelator-render views model.3mf --out renders/ --views front,right,top --grid --ssaa 4""",
+  modelator-render views model.3mf --out renders/ --views front,right,top --grid --clip x:0 --light top""",
     "camera": """command: modelator-render camera <file.3mf> --out <img.png> --mode <mode> [flags]
 description: Render a custom free-angle camera (orbit, look-at, focus-box, or preset)
 flags:
@@ -110,11 +120,15 @@ flags:
   --ssaa <1|2|4>          Anti-aliasing: 1=off, 2=RGSS-4, 4=4x4 (default: 2)
   --grid                  Show millimeter CAD grid (orthographic axis presets)
   --no-cavity             Disable screen-space CAD cavity shading
-  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1)
-  --no-color-by-part      Force single base color across all parts
+  --color-by-part         Force distinct palette colors per part (default: auto if parts > 1 and no 3MF colors)
+  --no-color-by-part      Use embedded 3MF colors or single base color
   --cull                  Enable backface culling
   --bg <R,G,B>            Background RGB 0..255
   --base-color <R,G,B>    Base material RGB 0..255
+  --light <preset|x,y,z>  Lighting preset (cad|top|front|dramatic|flat) or key light vector
+  --light-world           Interpret custom --light x,y,z in world space (Z-up)
+  --clip <spec>           3D section cut: x:0, y:10:flip, z:-5, or nx,ny,nz,offset
+  --section-tint <R,G,B>  RGB tint for interior backfaces revealed by --clip
   --backend <mode>        auto | raster | bvh4 (default: auto)
 examples[3]:
   modelator-render camera model.3mf --out hero.png --mode orbit --az 40 --el 25 --projection ortho
@@ -153,9 +167,7 @@ def _collapse_home(path_str: str) -> str:
 
 def _resolve_bin_display() -> str:
     argv0 = sys.argv[0] if sys.argv else "modelator-render"
-    resolved = shutil.which(argv0) or (
-        str(Path(argv0).resolve()) if Path(argv0).exists() else argv0
-    )
+    resolved = shutil.which(argv0) or (str(Path(argv0).resolve()) if Path(argv0).exists() else argv0)
     return _collapse_home(resolved)
 
 
@@ -312,10 +324,91 @@ def _require_input_file(cmd: str, positionals: list[str]) -> Path:
     if len(positionals) > 1:
         raise CliUsageError(
             f"unexpected extra positional arguments for `{cmd}`: {' '.join(positionals[1:])}",
-            help_hint=f"Pass a single <file.3mf> path; options must use --flag syntax",
+            help_hint="Pass a single <file.3mf> path; options must use --flag syntax",
             cmd=cmd,
         )
     return Path(positionals[0])
+
+
+def _parse_light_flag(vals: dict[str, str], bools: set[str], cmd: str) -> Light | None:
+    world_space = "--light-world" in bools
+    if "--light" not in vals:
+        if world_space:
+            raise CliUsageError(
+                "--light-world requires --light <x,y,z>",
+                help_hint="Example: --light 1,-1,2 --light-world",
+                cmd=cmd,
+            )
+        return None
+    raw = vals["--light"].strip()
+    if "," in raw:
+        key_dir = _parse_vec3_flag(raw, "--light", cmd)
+        return Light.custom(key_dir=key_dir, world_space=world_space)
+    if world_space:
+        raise CliUsageError(
+            "--light-world only applies to vector --light <x,y,z>, not named presets",
+            help_hint="Use --light 1,-1,2 --light-world or drop --light-world for presets",
+            cmd=cmd,
+        )
+    return Light.preset(raw)
+
+
+def _parse_clip_flag(vals: dict[str, str], cmd: str) -> ClipPlane | None:
+    tint = (
+        _parse_rgb_flag(vals["--section-tint"], "--section-tint", cmd) if "--section-tint" in vals else None
+    )
+    if "--clip" not in vals:
+        if tint is not None:
+            raise CliUsageError(
+                "--section-tint requires --clip <spec>",
+                help_hint="Example: --clip y:0 --section-tint 210,120,105",
+                cmd=cmd,
+            )
+        return None
+    raw = vals["--clip"].strip()
+    if ":" in raw:
+        parts = [p.strip() for p in raw.split(":")]
+        if len(parts) not in (2, 3):
+            raise CliUsageError(
+                f"invalid --clip {raw!r}; expected axis:offset or axis:offset:flip",
+                help_hint="Example: --clip x:0 or --clip z:25:flip",
+                cmd=cmd,
+            )
+        axis = parts[0].lower()
+        if axis not in ("x", "y", "z"):
+            raise CliUsageError(
+                f"invalid clip axis {axis!r}; expected x, y, or z",
+                help_hint="Example: --clip x:0",
+                cmd=cmd,
+            )
+        offset = _parse_float_flag(parts[1], "--clip", cmd)
+        flip = False
+        if len(parts) == 3:
+            if parts[2].lower() in ("flip", "neg", "-", "1", "true"):
+                flip = True
+            elif parts[2].lower() not in ("pos", "+", "0", "false"):
+                raise CliUsageError(
+                    f"invalid --clip direction {parts[2]!r}; expected 'flip'",
+                    help_hint="Example: --clip y:0:flip",
+                    cmd=cmd,
+                )
+        return ClipPlane.axis(axis, offset=offset, flip=flip, section_tint=tint)
+    nums = [p.strip() for p in raw.split(",")]
+    if len(nums) != 4:
+        raise CliUsageError(
+            f"invalid --clip {raw!r}; expected axis:offset[:flip] or nx,ny,nz,offset",
+            help_hint="Example: --clip x:0 or --clip 1,0,0,10",
+            cmd=cmd,
+        )
+    try:
+        nx, ny, nz, off = (float(nums[0]), float(nums[1]), float(nums[2]), float(nums[3]))
+    except ValueError as exc:
+        raise CliUsageError(
+            f"--clip contains non-numeric value in {raw!r}",
+            help_hint="Example: --clip 1,0,0,10",
+            cmd=cmd,
+        ) from exc
+    return ClipPlane.plane((nx, ny, nz), offset=off, section_tint=tint)
 
 
 def _resolve_color_by_part(scene: Scene, bools: set[str], cmd: str) -> bool:
@@ -327,6 +420,8 @@ def _resolve_color_by_part(scene: Scene, bools: set[str], cmd: str) -> bool:
     if "--color-by-part" in bools:
         return True
     if "--no-color-by-part" in bools:
+        return False
+    if scene.has_embedded_colors:
         return False
     return scene.part_count > 1
 
@@ -396,6 +491,7 @@ def _cmd_inspect(raw_args: list[str]) -> int:
         f"verts: {scene.vertex_count}",
         f"tris: {scene.triangle_count}",
         f"parts: {scene.part_count}",
+        f"embedded_colors: {str(scene.has_embedded_colors).lower()}",
         f"extents_mm: {_fmt_vec3(scene.extents)}",
         f"bounds_min_mm: {_fmt_vec3(bmin)}",
         f"bounds_max_mm: {_fmt_vec3(bmax)}",
@@ -446,6 +542,9 @@ def _cmd_blueprint(raw_args: list[str]) -> int:
             "--ssaa",
             "--bg",
             "--base-color",
+            "--light",
+            "--clip",
+            "--section-tint",
             "--backend",
         },
         bool_flags={
@@ -455,6 +554,7 @@ def _cmd_blueprint(raw_args: list[str]) -> int:
             "--color-by-part",
             "--no-color-by-part",
             "--cull",
+            "--light-world",
         },
         aliases={"-o": "--out"},
     )
@@ -475,11 +575,11 @@ def _cmd_blueprint(raw_args: list[str]) -> int:
     ssaa = _parse_int_flag(vals.get("--ssaa", "2"), "--ssaa", "blueprint")
     bg = _parse_rgb_flag(vals["--bg"], "--bg", "blueprint") if "--bg" in vals else None
     bc = (
-        _parse_rgb_flag(vals["--base-color"], "--base-color", "blueprint")
-        if "--base-color" in vals
-        else None
+        _parse_rgb_flag(vals["--base-color"], "--base-color", "blueprint") if "--base-color" in vals else None
     )
     backend = vals.get("--backend", "auto")
+    light = _parse_light_flag(vals, bools, "blueprint")
+    clip_plane = _parse_clip_flag(vals, "blueprint")
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
@@ -497,6 +597,8 @@ def _cmd_blueprint(raw_args: list[str]) -> int:
         background=bg,
         base_color=bc,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     saved = _atomic_write_bytes(out_path, png)
@@ -531,6 +633,9 @@ def _cmd_views(raw_args: list[str]) -> int:
             "--ssaa",
             "--bg",
             "--base-color",
+            "--light",
+            "--clip",
+            "--section-tint",
             "--backend",
         },
         bool_flags={
@@ -539,6 +644,7 @@ def _cmd_views(raw_args: list[str]) -> int:
             "--color-by-part",
             "--no-color-by-part",
             "--cull",
+            "--light-world",
         },
         aliases={"-o": "--out"},
     )
@@ -567,12 +673,10 @@ def _cmd_views(raw_args: list[str]) -> int:
     padding = _parse_float_flag(vals.get("--padding", "0.15"), "--padding", "views")
     ssaa = _parse_int_flag(vals.get("--ssaa", "2"), "--ssaa", "views")
     bg = _parse_rgb_flag(vals["--bg"], "--bg", "views") if "--bg" in vals else None
-    bc = (
-        _parse_rgb_flag(vals["--base-color"], "--base-color", "views")
-        if "--base-color" in vals
-        else None
-    )
+    bc = _parse_rgb_flag(vals["--base-color"], "--base-color", "views") if "--base-color" in vals else None
     backend = vals.get("--backend", "auto")
+    light = _parse_light_flag(vals, bools, "views")
+    clip_plane = _parse_clip_flag(vals, "views")
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
@@ -592,6 +696,8 @@ def _cmd_views(raw_args: list[str]) -> int:
         background=bg,
         base_color=bc,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -635,6 +741,9 @@ def _cmd_camera(raw_args: list[str]) -> int:
             "--ssaa",
             "--bg",
             "--base-color",
+            "--light",
+            "--clip",
+            "--section-tint",
             "--backend",
         },
         bool_flags={
@@ -643,6 +752,7 @@ def _cmd_camera(raw_args: list[str]) -> int:
             "--color-by-part",
             "--no-color-by-part",
             "--cull",
+            "--light-world",
         },
         aliases={"-o": "--out"},
     )
@@ -744,7 +854,7 @@ def _cmd_camera(raw_args: list[str]) -> int:
     elif mode == "preset":
         pname = vals.get("--preset", "iso")
         zoom = _parse_float_flag(vals.get("--zoom", "1.0"), "--zoom", "camera")
-        cam = Camera.preset(pname, zoom=zoom)  # type: ignore[arg-type]
+        cam = Camera.preset(pname, zoom=zoom)
     else:
         raise CliUsageError(
             f"unknown --mode {mode!r}; expected orbit, look-at, focus-box, or preset",
@@ -756,12 +866,10 @@ def _cmd_camera(raw_args: list[str]) -> int:
     padding = _parse_float_flag(vals.get("--padding", "0.15"), "--padding", "camera")
     ssaa = _parse_int_flag(vals.get("--ssaa", "2"), "--ssaa", "camera")
     bg = _parse_rgb_flag(vals["--bg"], "--bg", "camera") if "--bg" in vals else None
-    bc = (
-        _parse_rgb_flag(vals["--base-color"], "--base-color", "camera")
-        if "--base-color" in vals
-        else None
-    )
+    bc = _parse_rgb_flag(vals["--base-color"], "--base-color", "camera") if "--base-color" in vals else None
     backend = vals.get("--backend", "auto")
+    light = _parse_light_flag(vals, bools, "camera")
+    clip_plane = _parse_clip_flag(vals, "camera")
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
@@ -779,6 +887,8 @@ def _cmd_camera(raw_args: list[str]) -> int:
         background=bg,
         base_color=bc,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     saved = _atomic_write_bytes(out_path, png)
@@ -868,13 +978,7 @@ def _dispatch(argv: list[str]) -> int:
     if cmd in ("-h", "--help"):
         return _print_home()
     if cmd in ("-V", "--version"):
-        from importlib.metadata import PackageNotFoundError, version
-
-        try:
-            ver = version("modelator-render")
-        except PackageNotFoundError:
-            ver = "dev"
-        print(f"modelator-render: {ver}")
+        print(f"modelator-render: {__version__}")
         return 0
 
     handlers = {

@@ -3,6 +3,16 @@
 //! This crate intentionally has no Python/PyO3 dependencies so it can be tested,
 //! benchmarked, and reused directly from Rust (`cargo test`).
 
+#![allow(
+    unknown_lints,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::excessive_precision,
+    clippy::should_implement_trait,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_is_multiple_of
+)]
+
 mod bvh;
 pub mod camera;
 mod font;
@@ -118,7 +128,9 @@ mod tests {
 
         // Subsequent valid part still appends cleanly.
         let good_t = vec![[0, 1, 2]];
-        assert!(scene.push_indexed_part(&bad_v, &good_t, 1, Some("ok".into())).is_ok());
+        assert!(scene
+            .push_indexed_part(&bad_v, &good_t, 1, Some("ok".into()))
+            .is_ok());
         assert_eq!(scene.part_count(), 2);
         assert_eq!(scene.triangle_count(), orig_t + 1);
     }
@@ -233,8 +245,16 @@ mod tests {
         let mn = va.min(vb).to_array();
         let mx = va.max(vb).to_array();
         for i in 0..4 {
-            let exp_min = if a_vals[i] < b_vals[i] { a_vals[i] } else { b_vals[i] };
-            let exp_max = if a_vals[i] > b_vals[i] { a_vals[i] } else { b_vals[i] };
+            let exp_min = if a_vals[i] < b_vals[i] {
+                a_vals[i]
+            } else {
+                b_vals[i]
+            };
+            let exp_max = if a_vals[i] > b_vals[i] {
+                a_vals[i]
+            } else {
+                b_vals[i]
+            };
             assert_eq!(mn[i].to_bits(), exp_min.to_bits(), "min lane {i}");
             assert_eq!(mx[i].to_bits(), exp_max.to_bits(), "max lane {i}");
         }
@@ -307,20 +327,7 @@ mod tests {
 
         // Steep triangle with Z ranging from 1.0 to 100.0 across a small screen footprint.
         let steep = TriSetup::build(
-            1,
-            10.2,
-            10.2,
-            10.0,
-            26.8,
-            10.7,
-            100.0,
-            10.7,
-            26.8,
-            1.0,
-            64,
-            64,
-            true,
-            false,
+            1, 10.2, 10.2, 10.0, 26.8, 10.7, 100.0, 10.7, 26.8, 1.0, 64, 64, true, false,
         )
         .expect("Steep triangle setup");
 
@@ -406,7 +413,10 @@ mod tests {
 
         let m1 = scene.get_or_build_meshlets().expect("meshlets built");
         let b1 = scene.get_or_build_bvh4().expect("bvh4 built");
-        assert_eq!(m1.meshlets.len(), scene.get_or_build_meshlets().unwrap().meshlets.len());
+        assert_eq!(
+            m1.meshlets.len(),
+            scene.get_or_build_meshlets().unwrap().meshlets.len()
+        );
         let ptr_m1 = std::sync::Arc::as_ptr(&m1);
         let ptr_b1 = std::sync::Arc::as_ptr(&b1);
 
@@ -414,25 +424,71 @@ mod tests {
         scene.vertices[0] = [500.0, 500.0, 500.0];
         let m2 = scene.get_or_build_meshlets().expect("meshlets rebuilt");
         let b2 = scene.get_or_build_bvh4().expect("bvh4 rebuilt");
-        assert_ne!(ptr_m1, std::sync::Arc::as_ptr(&m2), "M1: meshlet cache stayed stale after vertex mutation");
-        assert_ne!(ptr_b1, std::sync::Arc::as_ptr(&b2), "M1: BVH4 cache stayed stale after vertex mutation");
+        assert_ne!(
+            ptr_m1,
+            std::sync::Arc::as_ptr(&m2),
+            "M1: meshlet cache stayed stale after vertex mutation"
+        );
+        assert_ne!(
+            ptr_b1,
+            std::sync::Arc::as_ptr(&b2),
+            "M1: BVH4 cache stayed stale after vertex mutation"
+        );
 
         // M2: Overlapping PartSpans must be rejected by validate_structure().
         let (cv, ct) = make_unit_cube();
         let mut bad_overlap = Scene::from_owned_mesh(cv.clone(), ct.clone(), 0, None).unwrap();
         bad_overlap.parts = vec![
-            PartSpan { tri_start: 0, tri_end: 6, vert_start: 0, vert_end: 8, part_index: 0, name: None },
-            PartSpan { tri_start: 4, tri_end: 12, vert_start: 0, vert_end: 8, part_index: 1, name: None },
+            PartSpan {
+                tri_start: 0,
+                tri_end: 6,
+                vert_start: 0,
+                vert_end: 8,
+                part_index: 0,
+                name: None,
+                color: None,
+            },
+            PartSpan {
+                tri_start: 4,
+                tri_end: 12,
+                vert_start: 0,
+                vert_end: 8,
+                part_index: 1,
+                name: None,
+                color: None,
+            },
         ];
-        assert!(bad_overlap.validate_structure().is_err(), "M2: overlapping PartSpans not rejected");
+        assert!(
+            bad_overlap.validate_structure().is_err(),
+            "M2: overlapping PartSpans not rejected"
+        );
 
         // M2: Gapped / uncovered PartSpans must also be rejected.
         let mut bad_gap = Scene::from_owned_mesh(cv, ct, 0, None).unwrap();
         bad_gap.parts = vec![
-            PartSpan { tri_start: 0, tri_end: 4, vert_start: 0, vert_end: 8, part_index: 0, name: None },
-            PartSpan { tri_start: 6, tri_end: 12, vert_start: 0, vert_end: 8, part_index: 1, name: None },
+            PartSpan {
+                tri_start: 0,
+                tri_end: 4,
+                vert_start: 0,
+                vert_end: 8,
+                part_index: 0,
+                name: None,
+                color: None,
+            },
+            PartSpan {
+                tri_start: 6,
+                tri_end: 12,
+                vert_start: 0,
+                vert_end: 8,
+                part_index: 1,
+                name: None,
+                color: None,
+            },
         ];
-        assert!(bad_gap.validate_structure().is_err(), "M2: gapped PartSpans not rejected");
+        assert!(
+            bad_gap.validate_structure().is_err(),
+            "M2: gapped PartSpans not rejected"
+        );
     }
 
     #[test]
@@ -460,8 +516,12 @@ mod tests {
             v1.push([gx + 1.0, 0.0, gy + 1.0]);
             t1.push([b, b + 1, b + 2]);
         }
-        scene.push_indexed_part(&v0, &t0, 0, Some("p0".into())).unwrap();
-        scene.push_indexed_part(&v1, &t1, 1, Some("p1".into())).unwrap();
+        scene
+            .push_indexed_part(&v0, &t0, 0, Some("p0".into()))
+            .unwrap();
+        scene
+            .push_indexed_part(&v1, &t1, 1, Some("p1".into()))
+            .unwrap();
 
         let cam = CameraSpec::Preset {
             name: "front".to_string(),
@@ -486,11 +546,20 @@ mod tests {
         let eq_z = F32x4::splat(2.0);
         let old_vis = [0u32, 0x7FFF_FFFF, 0x8000_0000, u32::MAX];
         // new_vis = 0x8000_0000 < lane 3 only (u32::MAX) -> bit 3 set (0b1000).
-        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0x8000_0000, &old_vis).movemask(), 0b1000);
+        assert_eq!(
+            F32x4::depth_wins_u32(eq_z, eq_z, 0x8000_0000, &old_vis).movemask(),
+            0b1000
+        );
         // new_vis = 0x7FFF_FFFF < lanes 2 and 3 -> 0b1100.
-        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0x7FFF_FFFF, &old_vis).movemask(), 0b1100);
+        assert_eq!(
+            F32x4::depth_wins_u32(eq_z, eq_z, 0x7FFF_FFFF, &old_vis).movemask(),
+            0b1100
+        );
         // new_vis = 0 < lanes 1, 2, 3 -> 0b1110.
-        assert_eq!(F32x4::depth_wins_u32(eq_z, eq_z, 0, &old_vis).movemask(), 0b1110);
+        assert_eq!(
+            F32x4::depth_wins_u32(eq_z, eq_z, 0, &old_vis).movemask(),
+            0b1110
+        );
 
         // Mask4::select_f32 and Mask4::store_u32_splat over all 16 bitmask combinations.
         let a = F32x4::from_array([10.0, 20.0, 30.0, 40.0]);
@@ -510,7 +579,14 @@ mod tests {
             m.store_u32_splat(77, &mut dst);
             for lane in 0..4 {
                 let on = ((pat >> lane) & 1) != 0;
-                assert_eq!(sel[lane], if on { (lane as f32 + 1.0) * 10.0 } else { lane as f32 + 1.0 });
+                assert_eq!(
+                    sel[lane],
+                    if on {
+                        (lane as f32 + 1.0) * 10.0
+                    } else {
+                        lane as f32 + 1.0
+                    }
+                );
                 assert_eq!(dst[lane], if on { 77 } else { 99 });
             }
         }
@@ -583,7 +659,7 @@ mod tests {
         )
         .unwrap();
         grid32.rasterize_tri(&extreme_z, 0, 0, 32, 32);
-        assert!(grid32.vis.iter().any(|&v| v == 7));
+        assert!(grid32.vis.contains(&7));
     }
 
     #[test]
@@ -634,7 +710,8 @@ mod tests {
             shuffled.push(tris[cur]);
             cur = (cur + step) % tris.len();
         }
-        let scene = Scene::from_owned_mesh(verts, shuffled, 0, Some("shuffled_sphere".into())).unwrap();
+        let scene =
+            Scene::from_owned_mesh(verts, shuffled, 0, Some("shuffled_sphere".into())).unwrap();
         let ml = scene.get_or_build_meshlets().expect("meshlets built");
         assert!(
             !ml.tri_order.is_empty(),
@@ -852,6 +929,7 @@ mod tests {
             vert_end: 99,
             part_index: 0,
             name: None,
+            color: None,
         }];
         assert!(bad_v.validate_structure().is_err());
 
@@ -859,23 +937,44 @@ mod tests {
         let mut tf_nan = Affine3MF::identity();
         tf_nan.m[0] = f64::NAN;
         assert!(sc
-            .push_transformed_part(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], &tf_nan, 1, None)
+            .push_transformed_part(
+                &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                &[[0, 1, 2]],
+                &tf_nan,
+                1,
+                None
+            )
             .is_err());
         let mut tf_refl = Affine3MF::identity();
         tf_refl.m[0] = -1.0;
         assert!(sc
-            .push_transformed_part(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]], &tf_refl, 1, None)
+            .push_transformed_part(
+                &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                &[[0, 1, 2]],
+                &tf_refl,
+                1,
+                None
+            )
             .is_ok());
 
         // Bug #8: Large 100mm flat face + small 2mm patch 0.01mm above tilted 1 deg MUST be caught!
         let mut zsc = Scene::new();
         let big_v = vec![[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [0.0, 50.0, 0.0]];
         let tilt_dz = 2.0f32 * (1.0f32.to_radians()).sin();
-        let small_v = vec![[-1.0, -1.0, 0.01], [1.0, -1.0, 0.01 + tilt_dz], [0.0, 1.0, 0.01]];
-        zsc.push_indexed_part(&big_v, &[[0, 1, 2]], 0, Some("big".into())).unwrap();
-        zsc.push_indexed_part(&small_v, &[[0, 1, 2]], 1, Some("small".into())).unwrap();
+        let small_v = vec![
+            [-1.0, -1.0, 0.01],
+            [1.0, -1.0, 0.01 + tilt_dz],
+            [0.0, 1.0, 0.01],
+        ];
+        zsc.push_indexed_part(&big_v, &[[0, 1, 2]], 0, Some("big".into()))
+            .unwrap();
+        zsc.push_indexed_part(&small_v, &[[0, 1, 2]], 1, Some("small".into()))
+            .unwrap();
         let rep = zsc.detect_z_fighting(0.15, 12.0, false).unwrap();
-        assert_eq!(rep.conflict_pairs, 1, "Bug #8: small tilted patch on big face was missed!");
+        assert_eq!(
+            rep.conflict_pairs, 1,
+            "Bug #8: small tilted patch on big face was missed!"
+        );
 
         // include_same_part=true catches duplicate coplanar triangles inside one part.
         let dup_same = Scene::from_owned_mesh(
@@ -885,8 +984,20 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(dup_same.detect_z_fighting(0.15, 12.0, false).unwrap().conflict_pairs, 0);
-        assert_eq!(dup_same.detect_z_fighting(0.15, 12.0, true).unwrap().conflict_pairs, 1);
+        assert_eq!(
+            dup_same
+                .detect_z_fighting(0.15, 12.0, false)
+                .unwrap()
+                .conflict_pairs,
+            0
+        );
+        assert_eq!(
+            dup_same
+                .detect_z_fighting(0.15, 12.0, true)
+                .unwrap()
+                .conflict_pairs,
+            1
+        );
         let _ = Vec3::new(0.0, 0.0, 0.0);
     }
 
@@ -899,8 +1010,14 @@ mod tests {
         // Bug #5: 1e-10 mm micro-box and degenerate point FocusBox resolve & render cleanly.
         let s = 1e-10f32;
         let micro_v = vec![
-            [0.0, 0.0, 0.0], [s, 0.0, 0.0], [s, s, 0.0], [0.0, s, 0.0],
-            [0.0, 0.0, s], [s, 0.0, s], [s, s, s], [0.0, s, s],
+            [0.0, 0.0, 0.0],
+            [s, 0.0, 0.0],
+            [s, s, 0.0],
+            [0.0, s, 0.0],
+            [0.0, 0.0, s],
+            [s, 0.0, s],
+            [s, s, s],
+            [0.0, s, s],
         ];
         let (_, ct) = make_unit_cube();
         let micro = Scene::from_owned_mesh(micro_v, ct, 0, None).unwrap();
@@ -918,11 +1035,23 @@ mod tests {
         let resolved = orbit.resolve(&micro.aabb, 0.15, 64, 64).unwrap();
         match resolved.projection {
             crate::camera::ResolvedProjection::Perspective { near, .. } => {
-                assert!(near < 1e-10, "Bug #5: adaptive_near ({near}) clipped 1e-10 micro scene!");
+                assert!(
+                    near < 1e-10,
+                    "Bug #5: adaptive_near ({near}) clipped 1e-10 micro scene!"
+                );
             }
             _ => panic!("expected perspective"),
         }
-        let png = render_single_camera(&micro, &orbit, &RenderOptions { width: 32, height: 32, ..RenderOptions::default() }).unwrap();
+        let png = render_single_camera(
+            &micro,
+            &orbit,
+            &RenderOptions {
+                width: 32,
+                height: 32,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // Degenerate point FocusBox resolves cleanly without clipping near > dist.
@@ -970,10 +1099,10 @@ mod tests {
 
     #[test]
     fn threemf_streaming_event_limit_spec_checks_and_export_bugs_2_7_11_12() {
-        use std::io::{Cursor, Write};
         use crate::threemf::{
             export_3mf_file, export_3mf_writer, parse_3mf_bytes_with_limits, ParseLimits,
         };
+        use std::io::{Cursor, Write};
 
         let make_zip = |files: &[(&str, &str)]| -> Vec<u8> {
             let mut cur = Cursor::new(Vec::new());
@@ -1012,14 +1141,22 @@ mod tests {
   <resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><vertices/><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
   <build><item objectid="1"/></build>
 </model>"#;
-        assert!(parse_3mf_bytes_with_limits(&make_zip(&[("3D/3dmodel.model", dup_verts)]), ParseLimits::default()).is_err());
+        assert!(parse_3mf_bytes_with_limits(
+            &make_zip(&[("3D/3dmodel.model", dup_verts)]),
+            ParseLimits::default()
+        )
+        .is_err());
 
         let dup_build = r#"<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
   <resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
   <build><item objectid="1"/></build><build><item objectid="1"/></build>
 </model>"#;
-        assert!(parse_3mf_bytes_with_limits(&make_zip(&[("3D/3dmodel.model", dup_build)]), ParseLimits::default()).is_err());
+        assert!(parse_3mf_bytes_with_limits(
+            &make_zip(&[("3D/3dmodel.model", dup_build)]),
+            ParseLimits::default()
+        )
+        .is_err());
 
         // Bug #12: export_3mf_writer rejects NaN vertices even without verify=true.
         let (cv, ct) = make_unit_cube();
@@ -1037,8 +1174,12 @@ mod tests {
         let exported = export_3mf_bytes(&shifted_sc, true).unwrap();
         let mut za = zip::ZipArchive::new(Cursor::new(exported)).unwrap();
         let mut xml = String::new();
-        std::io::Read::read_to_string(&mut za.by_name("3D/3dmodel.model").unwrap(), &mut xml).unwrap();
-        assert!(xml.contains(r#"type="model""#), "Bug #7: high-offset closed solid downgraded to surface!");
+        std::io::Read::read_to_string(&mut za.by_name("3D/3dmodel.model").unwrap(), &mut xml)
+            .unwrap();
+        assert!(
+            xml.contains(r#"type="model""#),
+            "Bug #7: high-offset closed solid downgraded to surface!"
+        );
 
         // Bug #11: Concurrent export_3mf_file calls in the same process never collide on temp filename.
         let tmp_dir = std::env::temp_dir().join(format!("modelator_t11_{}", std::process::id()));
@@ -1051,5 +1192,254 @@ mod tests {
             h2.join().unwrap().unwrap();
         });
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn original_cad_font_metrics_and_antialiasing() {
+        use crate::font::{
+            badge_size_px, draw_badge_in_band, draw_text_in_band, text_height_px, text_width_px,
+            FontWeight,
+        };
+        assert_eq!(text_width_px("", 14.0, FontWeight::Regular), 0);
+        let w_reg = text_width_px("FRONT 120×80 mm", 14.0, FontWeight::Regular);
+        let h_reg = text_height_px(14.0, FontWeight::Regular);
+        assert!(w_reg > 80 && h_reg >= 12);
+
+        let (bw, bh) = badge_size_px("GRID: 20 mm (X/Z)", 13.0, FontWeight::Bold, 6, 3);
+        assert!(bw > 100 && bh >= 18);
+
+        let img_w = 240usize;
+        let band_h = 40usize;
+        let mut band = vec![245u8; img_w * band_h * 3];
+        draw_badge_in_band(
+            &mut band,
+            img_w,
+            0,
+            band_h,
+            "FRONT 120×80°±0.5",
+            6,
+            6,
+            0,
+            img_w,
+            14.0,
+            FontWeight::Bold,
+            6,
+            3,
+            [24, 34, 48],
+            [250, 251, 253],
+            230,
+            [180, 192, 208],
+        );
+        // Must have dark ink pixels AND smooth intermediate AA shades.
+        let mut dark = 0usize;
+        let mut mid = 0usize;
+        for px in band.chunks_exact(3) {
+            if px[0] < 60 {
+                dark += 1;
+            } else if px[0] > 70 && px[0] < 210 {
+                mid += 1;
+            }
+        }
+        assert!(dark > 40, "expected glyph ink pixels, got {dark}");
+        assert!(mid > 20, "expected smooth AA transition pixels, got {mid}");
+
+        // Band out of vertical range is a clean no-op.
+        let mut untouched = vec![123u8; img_w * 10 * 3];
+        draw_text_in_band(
+            &mut untouched,
+            img_w,
+            100,
+            10,
+            "ABC",
+            0,
+            0,
+            0,
+            img_w,
+            14.0,
+            FontWeight::Regular,
+            [0, 0, 0],
+        );
+        assert!(untouched.iter().all(|&b| b == 123));
+    }
+
+    #[test]
+    fn threemf_embedded_colors_basematerials_colorgroup_and_roundtrip() {
+        use crate::threemf::{export_3mf_bytes, parse_3mf_bytes};
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let make_zip = |xml: &str| -> Vec<u8> {
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cur);
+                z.start_file("3D/3dmodel.model", SimpleFileOptions::default())
+                    .unwrap();
+                z.write_all(xml.as_bytes()).unwrap();
+                z.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        // 1) Core <basematerials> + Materials Extension <m:colorgroup> + per-object & per-triangle colors.
+        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter"
+       xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+       xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+       requiredextensions="m">
+  <resources>
+    <basematerials id="1">
+      <base name="red" displaycolor="#E03020"/>
+      <base name="green" displaycolor="#20C040FF"/>
+    </basematerials>
+    <m:colorgroup id="2">
+      <m:color color="#3060F0"/>
+      <m:color color="#F0D020"/>
+    </m:colorgroup>
+    <object id="3" type="surface" name="base_part" pid="1" pindex="0">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="0"/>
+          <vertex x="10" y="0" z="0"/>
+          <vertex x="10" y="10" z="0"/>
+          <vertex x="0" y="10" z="0"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="1" v3="2"/>
+          <triangle v1="0" v2="2" v3="3" pid="2" p1="0"/>
+        </triangles>
+      </mesh>
+    </object>
+    <object id="4" type="surface" name="cg_part" pid="2" pindex="1">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="5"/>
+          <vertex x="10" y="0" z="5"/>
+          <vertex x="10" y="10" z="5"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="1" v3="2"/>
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build>
+    <item objectid="3"/>
+    <item objectid="4"/>
+  </build>
+</model>"##;
+        let scene = parse_3mf_bytes(&make_zip(xml)).unwrap();
+        assert!(scene.has_embedded_colors());
+        assert_eq!(scene.parts[0].color, Some([0xE0, 0x30, 0x20]));
+        assert_eq!(scene.parts[1].color, Some([0xF0, 0xD0, 0x20]));
+        assert_eq!(
+            scene.triangle_embedded_color(0, scene.parts[0].color),
+            Some([0xE0, 0x30, 0x20])
+        );
+        assert_eq!(
+            scene.triangle_embedded_color(1, scene.parts[0].color),
+            Some([0x30, 0x60, 0xF0])
+        );
+
+        // Round-trip export must preserve both part and per-triangle embedded colors!
+        let exported = export_3mf_bytes(&scene, true).unwrap();
+        let reopened = parse_3mf_bytes(&exported).unwrap();
+        assert!(reopened.has_embedded_colors());
+        assert_eq!(reopened.parts[0].color, Some([0xE0, 0x30, 0x20]));
+        assert_eq!(reopened.parts[1].color, Some([0xF0, 0xD0, 0x20]));
+        assert_eq!(
+            reopened.triangle_embedded_color(1, reopened.parts[0].color),
+            Some([0x30, 0x60, 0xF0])
+        );
+
+        // Unsupported required extension still rejected.
+        let bad_ext = xml.replace(r#"requiredextensions="m""#, r#"requiredextensions="m p""#);
+        assert!(parse_3mf_bytes(&make_zip(&bad_ext)).is_err());
+
+        // Invalid hex color rejected.
+        let bad_hex = xml.replace("#E03020", "#ZZZZZZ");
+        assert!(parse_3mf_bytes(&make_zip(&bad_hex)).is_err());
+    }
+
+    #[test]
+    fn custom_lighting_and_clip_plane_work_in_both_raster_and_bvh4() {
+        use crate::camera::CameraSpec;
+        use crate::rasterizer::{
+            render_single_camera, AaMode, ClipPlane, LightConfig, RenderBackend, RenderOptions,
+        };
+
+        let (cv, ct) = make_unit_cube();
+        let sc = Scene::from_owned_mesh(cv, ct, 0, Some("cube".into())).unwrap();
+        let cam = CameraSpec::Orbit {
+            azimuth_deg: 35.0,
+            elevation_deg: 25.0,
+            target: None,
+            distance: None,
+            up: None,
+            projection: crate::camera::ProjectionMode::Orthographic,
+            fov_deg: 45.0,
+            zoom: 1.0,
+            near: 0.0,
+        };
+
+        // Light validation & presets.
+        assert!(LightConfig::preset("nonexistent").is_err());
+        let bad_light = LightConfig {
+            key_dir: [0.0, 0.0, 0.0],
+            ..LightConfig::default()
+        };
+        assert!(bad_light.validate().is_err());
+
+        // ClipPlane validation.
+        assert!(ClipPlane::axis("w", 0.0, false, None).is_err());
+        assert!(ClipPlane::new([0.0, 0.0, 0.0], 0.0, None).is_err());
+
+        for backend in [RenderBackend::Raster, RenderBackend::Bvh4] {
+            let base_opts = RenderOptions {
+                width: 96,
+                height: 96,
+                aa_mode: AaMode::None,
+                cavity: false,
+                backend,
+                ..RenderOptions::default()
+            };
+            let png_cad = render_single_camera(&sc, &cam, &base_opts).unwrap();
+            let png_dram = render_single_camera(
+                &sc,
+                &cam,
+                &RenderOptions {
+                    light: LightConfig::preset("dramatic").unwrap(),
+                    ..base_opts.clone()
+                },
+            )
+            .unwrap();
+            assert_ne!(png_cad, png_dram, "Lighting preset must affect {backend:?}");
+
+            // Cut cube in half at X = 0.5 (keep X >= 0.5) with custom copper section tint.
+            let cut = ClipPlane::axis("x", 0.5, false, Some([210, 110, 90])).unwrap();
+            let png_cut = render_single_camera(
+                &sc,
+                &cam,
+                &RenderOptions {
+                    clip_plane: Some(cut),
+                    ..base_opts.clone()
+                },
+            )
+            .unwrap();
+            assert_ne!(png_cad, png_cut, "ClipPlane must cut cube in {backend:?}");
+
+            // Clip everything away (X >= 10.0) -> blank background PNG still valid!
+            let cut_all = ClipPlane::axis("x", 10.0, false, None).unwrap();
+            let png_empty = render_single_camera(
+                &sc,
+                &cam,
+                &RenderOptions {
+                    clip_plane: Some(cut_all),
+                    ..base_opts
+                },
+            )
+            .unwrap();
+            assert!(png_empty.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_ne!(png_cut, png_empty);
+        }
     }
 }

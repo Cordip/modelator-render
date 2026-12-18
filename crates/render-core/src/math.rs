@@ -213,8 +213,7 @@ impl Affine3MF {
     #[inline]
     pub fn determinant_3x3(&self) -> f64 {
         let m = &self.m;
-        m[0] * (m[4] * m[8] - m[5] * m[7])
-            - m[1] * (m[3] * m[8] - m[5] * m[6])
+        m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
             + m[2] * (m[3] * m[7] - m[4] * m[6])
     }
 
@@ -235,8 +234,7 @@ impl Affine3MF {
         let a20 = m[6] * inv;
         let a21 = m[7] * inv;
         let a22 = m[8] * inv;
-        (a00 * (a11 * a22 - a12 * a21)
-            - a01 * (a10 * a22 - a12 * a20)
+        (a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20)
             + a02 * (a10 * a21 - a11 * a20))
             < 0.0
     }
@@ -468,14 +466,7 @@ impl CameraBasis {
         // Right vector always stays in the XY plane rotated by azimuth -> smooth even at ±90° poles!
         let right = Vec3::new(cos_az as f32, sin_az as f32, 0.0).normalize();
         let up = right.cross(forward).normalize();
-        (
-            Self {
-                right,
-                up,
-                forward,
-            },
-            dir_to_cam,
-        )
+        (Self { right, up, forward }, dir_to_cam)
     }
 
     pub fn from_view_name(name: &str) -> Result<(Self, AxisPreset), String> {

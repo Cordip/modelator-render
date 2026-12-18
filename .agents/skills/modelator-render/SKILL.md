@@ -46,16 +46,20 @@ All commands print compact TOON on `stdout` (exit `0` = ok, `1` = runtime error,
    modelator-render blueprint model.3mf --out /tmp/blueprint.png
    ```
    - `FRONT`, `RIGHT`, and `TOP` share one exact millimeter scale with a pale CAD coordinate grid (`X=0, Y=0, Z=0` axes + edge rulers) behind the model.
-   - Multi-part `.3mf` assemblies automatically get distinct palette colors (`--color-by-part` auto-enabled when `parts > 1`).
+   - Multi-part `.3mf` assemblies preserve embedded 3MF `<basematerials>`/`<m:colorgroup>` colors automatically, or use distinct palette colors when no 3MF colors are present (override with `--color-by-part` / `--no-color-by-part`).
 
 3. **Open the PNG with your image-reading tool** and inspect proportions, alignment, joints, silhouettes, and millimeter coordinates directly against the rulers.
 
-4. **Zoom into specific joints, details, or Z-fighting boxes** with free-angle cameras:
+4. **Zoom into specific joints, inspect internal cavities with cross-sections, or adjust lighting**:
    ```bash
    # Frame a 3D bounding box (e.g. a joint or conflict box from `check`):
    modelator-render camera model.3mf --out /tmp/joint.png \
      --mode focus-box --box-min -20,-15,90 --box-max 20,15,120 \
      --az 35 --el 25 --projection ortho --ssaa 2
+
+   # Cross-section cut along Y=0 with distinct interior tint & dramatic raking light:
+   modelator-render blueprint model.3mf --out /tmp/section.png \
+     --clip y:0 --section-tint 210,120,105 --light dramatic
 
    # Arbitrary spherical orbit (azimuth/elevation in degrees):
    modelator-render camera model.3mf --out /tmp/hero.png \

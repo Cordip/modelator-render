@@ -11,9 +11,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
-import pytest
-
 import modelator_render as mr
+import pytest
 from modelator_render import ALL_VIEWS, BLUEPRINT_VIEWS, Camera, Scene
 
 ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
@@ -176,11 +175,15 @@ def test_positive_orientation_not_mirrored() -> None:
     fx0, fx1, fy0, fy1 = pixel_bbox(200, 200, rgb_f)
     # Count non-bg pixels in bottom quarter vs top quarter on the right half
     bottom_right = sum(
-        1 for y in range(fy1 - 15, fy1) for x in range((fx0 + fx1) // 2, fx1 + 1)
+        1
+        for y in range(fy1 - 15, fy1)
+        for x in range((fx0 + fx1) // 2, fx1 + 1)
         if get_pixel(rgb_f, 200, x, y) != DEFAULT_BG
     )
     top_right = sum(
-        1 for y in range(fy0, fy0 + 15) for x in range((fx0 + fx1) // 2, fx1 + 1)
+        1
+        for y in range(fy0, fy0 + 15)
+        for x in range((fx0 + fx1) // 2, fx1 + 1)
         if get_pixel(rgb_f, 200, x, y) != DEFAULT_BG
     )
     assert bottom_right > top_right * 3
@@ -258,9 +261,7 @@ def test_positive_free_cameras_and_orbit_poles_match_presets() -> None:
 
     # Exact ±90° elevation poles must succeed smoothly with no gimbal-lock NaN!
     for el in (90.0, -90.0):
-        png = scene.render_camera(
-            Camera.orbit(0.0, el, projection="orthographic"), width=160, height=160
-        )
+        png = scene.render_camera(Camera.orbit(0.0, el, projection="orthographic"), width=160, height=160)
         w, h, rgb = decode_png_rgb(png)
         assert (w, h) == (160, 160)
         assert count_non_bg(rgb) > 50
@@ -350,7 +351,10 @@ def test_positive_all_sample_models_watertight_with_backface_culling_and_joint_v
         ("shovel_short", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_shovel(160.0)).to_3mf_bytes())),
         ("l_bracket", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_l_bracket()).to_3mf_bytes())),
         ("coffee_mug", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_coffee_mug()).to_3mf_bytes())),
-        ("spur_gear", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_gear(coplanar_bore=False)).to_3mf_bytes())),
+        (
+            "spur_gear",
+            Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_gear(coplanar_bore=False)).to_3mf_bytes()),
+        ),
     ]
     for mf in sorted(ASSETS_DIR.rglob("*.3mf")):
         scenes.append((mf.name, Scene.from_3mf(mf)))
@@ -366,8 +370,10 @@ def test_positive_all_sample_models_watertight_with_backface_culling_and_joint_v
 
     # Verify shovel parts actually have vertices inside the spec joint zone [-10,-10,95]..[10,10,112]
     blade, collar, handle, _ = mr.models.make_shovel()
+
     def in_joint(verts: list[list[float]]) -> int:
         return sum(1 for x, y, z in verts if -12 <= x <= 12 and -12 <= y <= 12 and 95 <= z <= 112)
+
     assert in_joint(blade[0]) >= 2
     assert in_joint(collar[0]) >= 20
     assert in_joint(handle[0]) >= 20
@@ -396,8 +402,12 @@ def test_positive_spec_dict_and_buffers_and_atomic_save(tmp_path: Path) -> None:
     s_list = Scene.from_mesh(verts, tris)
     s_1d = Scene.from_mesh(vf, ti)
     s_2d = Scene.from_buffers(mv_v, mv_t)
-    assert s_list.render_views(["front"], width=96, height=96) == s_1d.render_views(["front"], width=96, height=96)
-    assert s_list.render_views(["front"], width=96, height=96) == s_2d.render_views(["front"], width=96, height=96)
+    assert s_list.render_views(["front"], width=96, height=96) == s_1d.render_views(
+        ["front"], width=96, height=96
+    )
+    assert s_list.render_views(["front"], width=96, height=96) == s_2d.render_views(
+        ["front"], width=96, height=96
+    )
 
     # Atomic save_3mf + save_views
     saved_3mf = scene.save_3mf(tmp_path / "out.3mf")
@@ -445,7 +455,7 @@ def test_edge_p01_high_offset_small_triangle_depth_precision() -> None:
     scene = Scene.from_parts(
         [
             (frame_v, [[0, 1, 2]]),
-            (closer_v, [[0, 1, 2]]),   # part 1 = terracotta (closer!)
+            (closer_v, [[0, 1, 2]]),  # part 1 = terracotta (closer!)
             (farther_v, [[0, 1, 2]]),  # part 2 = sage green (farther!)
         ]
     )
@@ -605,7 +615,9 @@ def test_edge_aa_rgss4_and_ssaa4_exact_and_near_vertical_smoothness() -> None:
     # Collect distinct colors along the tilted edge (excluding pure bg and pure interior color)
     colors = {get_pixel(rgb_rgss, 128, x, y) for y in range(20, 108) for x in range(40, 88)}
     # RGSS-4 has 4 distinct X sample offsets -> at least 3 intermediate shades + bg + solid = >= 5 colors!
-    assert len(colors) >= 5, f"RGSS-4 should produce smooth multi-level edge shading, got {len(colors)} colors"
+    assert len(colors) >= 5, (
+        f"RGSS-4 should produce smooth multi-level edge shading, got {len(colors)} colors"
+    )
 
     # Exact 4x4 supersampling verification (raw rasterizer without screen-space cavity post-pass):
     # ssaa=4 at 32x32 == exact 4x4 average of ssaa=1 at 128x128!
@@ -657,9 +669,7 @@ def test_positive_cad_cavity_darkens_concave_joints_without_touching_background(
 def test_z_fighting_detector_catches_bad_gear_and_passes_fixed_gear() -> None:
     """Verify Scene.detect_z_fighting() catches the coplanar-bore gear and passes the press-fit
     gear (both via 3MF round-trip), as well as exact coplanar vs adjacent triangles."""
-    bad_gear = Scene.from_3mf_bytes(
-        Scene.from_parts(mr.models.make_gear(coplanar_bore=True)).to_3mf_bytes()
-    )
+    bad_gear = Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_gear(coplanar_bore=True)).to_3mf_bytes())
     rep_bad = bad_gear.detect_z_fighting()
     assert rep_bad["has_z_fighting"] is True
     assert rep_bad["conflict_pairs"] > 0
@@ -916,7 +926,7 @@ def test_regression_p1_02_empty_shared_dag_fast_and_valid_dag_preserves_instance
     empty_dag_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
-        f'<resources>{"".join(objs)}</resources>'
+        f"<resources>{''.join(objs)}</resources>"
         '<build><item objectid="23"/></build></model>'
     )
     with pytest.raises(ValueError, match="no valid triangles"):
@@ -974,6 +984,7 @@ def test_regression_p1_04_coffee_mug_outward_volume_and_surface_vs_model_export(
 
 def test_regression_p1_05_and_p2_20_buffer_endianness_alignment_and_mixed_inputs() -> None:
     import ctypes
+
     from modelator_render._native import NativeScene
 
     # Native explicit-endian ctypes buffer (`<f` on little-endian) must work on both public & native API!
@@ -1002,7 +1013,9 @@ def test_regression_p1_05_and_p2_20_buffer_endianness_alignment_and_mixed_inputs
     # Mixed buffer + Python list inputs work in both Scene.from_mesh and Scene.from_parts.
     s_mixed = Scene.from_mesh(array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0]), [[0, 1, 2]])
     assert s_mixed.triangle_count == 1
-    s_parts_buf = Scene.from_parts([(array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0]), array.array("I", [0, 1, 2]))])
+    s_parts_buf = Scene.from_parts(
+        [(array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0]), array.array("I", [0, 1, 2]))]
+    )
     assert s_parts_buf.triangle_count == 1
 
 
@@ -1073,8 +1086,11 @@ def test_regression_p2_06_perspective_cavity_no_false_brightening_on_flat_plane(
 
 def test_regression_p2_08_09_10_grid_back_left_micro_and_extreme() -> None:
     s = Scene.from_mesh(*mr.models.make_box(-20, 20, -20, 20, 0, 40))
-    w, _, front_rgb = decode_png_rgb(s.render_views(["front"], width=256, height=256, show_grid=True)["front"])
+    w, _, front_rgb = decode_png_rgb(
+        s.render_views(["front"], width=256, height=256, show_grid=True)["front"]
+    )
     _, _, back_rgb = decode_png_rgb(s.render_views(["back"], width=256, height=256, show_grid=True)["back"])
+
     # Count tick label pixels along the bottom ruler band in front vs back (must both have multiple ticks).
     def bottom_ink(rgb: bytes) -> int:
         return sum(1 for y in range(230, 255) for x in range(20, 236) if get_pixel(rgb, w, x, y)[0] < 160)
@@ -1152,6 +1168,7 @@ def test_regression_p2_14_15_16_18_threemf_structure_ids_and_names() -> None:
 
 def test_regression_p2_21_23_24_and_p3_02_05_misc_contracts() -> None:
     import os
+
     from modelator_render._native import NativeCamera, NativeScene
 
     # P2-21: POSIX non-UTF-8 path raises FileNotFoundError (not UnicodeEncodeError).
@@ -1198,12 +1215,24 @@ def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
     for ssaa in (1, 2, 4):
         for cull in (False, True):
             r_png = scene.render_views(
-                ["iso"], width=160, height=160, ssaa=ssaa, color_by_part=True,
-                backface_culling=cull, cavity=True, backend="raster",
+                ["iso"],
+                width=160,
+                height=160,
+                ssaa=ssaa,
+                color_by_part=True,
+                backface_culling=cull,
+                cavity=True,
+                backend="raster",
             )["iso"]
             b_png = scene.render_views(
-                ["iso"], width=160, height=160, ssaa=ssaa, color_by_part=True,
-                backface_culling=cull, cavity=True, backend="bvh4",
+                ["iso"],
+                width=160,
+                height=160,
+                ssaa=ssaa,
+                color_by_part=True,
+                backface_culling=cull,
+                cavity=True,
+                backend="bvh4",
             )["iso"]
             rw, rh, r_rgb = decode_png_rgb(r_png)
             bw, bh, b_rgb = decode_png_rgb(b_png)
@@ -1216,7 +1245,9 @@ def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
                     if max(abs(p1[0] - p2[0]), abs(p1[1] - p2[1]), abs(p1[2] - p2[2])) > 20:
                         diff_px += 1
             # Only subpixel silhouette tie-breaks can differ slightly (<1% of image).
-            assert diff_px < rw * rh * 0.01, f"raster vs bvh4 diverged on {diff_px} px (ssaa={ssaa}, cull={cull})"
+            assert diff_px < rw * rh * 0.01, (
+                f"raster vs bvh4 diverged on {diff_px} px (ssaa={ssaa}, cull={cull})"
+            )
 
     # Perspective + Blueprint on BVH4
     cam = Camera.orbit(35, 25, projection="perspective")
@@ -1228,10 +1259,7 @@ def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
         1
         for y in range(rh)
         for x in range(rw)
-        if max(
-            abs(get_pixel(r_rgb, rw, x, y)[k] - get_pixel(b_rgb, bw, x, y)[k])
-            for k in range(3)
-        ) > 25
+        if max(abs(get_pixel(r_rgb, rw, x, y)[k] - get_pixel(b_rgb, bw, x, y)[k]) for k in range(3)) > 25
     )
     assert diff_px < rw * rh * 0.015
 
@@ -1269,12 +1297,18 @@ def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
     assert sphere.triangle_count > 4096
 
     # Exact determinism across repeated renders
-    p1 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")["iso"]
-    p2 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")["iso"]
+    p1 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")[
+        "iso"
+    ]
+    p2 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")[
+        "iso"
+    ]
     assert p1 == p2
 
     # Backface-culled meshlets vs non-culled closed sphere must match closely (zero holes from cone cull!)
-    p_nocull = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=False, backend="raster")["iso"]
+    p_nocull = sphere.render_views(
+        ["iso"], width=192, height=192, ssaa=2, backface_culling=False, backend="raster"
+    )["iso"]
     w, h, rgb_c = decode_png_rgb(p1)
     _, _, rgb_n = decode_png_rgb(p_nocull)
     holes = sum(
@@ -1306,15 +1340,14 @@ def test_regression_r1_r3_r4_s3_rasterizer_geometry_edge_cases() -> None:
         [15000.0, 0.0, -1200.0 + 1.0 / 64.0],
     ]
     sc_r1 = Scene.from_mesh(verts_r1, [[0, 1, 2]])
-    cam_r1 = Camera.look_at((400.0, -500.0, 400.0), (400.0, 0.0, 400.0), projection="orthographic", ortho_half_extent=400.0)
+    cam_r1 = Camera.look_at(
+        (400.0, -500.0, 400.0), (400.0, 0.0, 400.0), projection="orthographic", ortho_half_extent=400.0
+    )
     png_r1 = sc_r1.render_camera(cam_r1, width=800, height=800, ssaa=1, cavity=False, backend="raster")
     w, h, rgb = decode_png_rgb(png_r1)
     # Center 200x200 box around (400, 400) is deep inside the triangle -> must be 100% solid!
     solid_center = sum(
-        1
-        for y in range(300, 500)
-        for x in range(300, 500)
-        if get_pixel(rgb, w, x, y) != DEFAULT_BG
+        1 for y in range(300, 500) for x in range(300, 500) if get_pixel(rgb, w, x, y) != DEFAULT_BG
     )
     assert solid_center == 200 * 200, f"R1: dropped {40000 - solid_center} pixels in guard-band triangle"
 
@@ -1324,7 +1357,12 @@ def test_regression_r1_r3_r4_s3_rasterizer_geometry_edge_cases() -> None:
         [
             {
                 "id": "backdrop",
-                "vertices": [[-10.0, 10.0, -10.0], [10.0, 10.0, -10.0], [10.0, 10.0, 10.0], [-10.0, 10.0, 10.0]],
+                "vertices": [
+                    [-10.0, 10.0, -10.0],
+                    [10.0, 10.0, -10.0],
+                    [10.0, 10.0, 10.0],
+                    [-10.0, 10.0, 10.0],
+                ],
                 "triangles": [[0, 1, 2], [0, 2, 3]],
             },
             {
@@ -1371,7 +1409,9 @@ def test_regression_r1_r3_r4_s3_rasterizer_geometry_edge_cases() -> None:
         ],
         [[0, 1, 2], [1, 0, 3]],  # reverse shared edge (0,1) vs (1,0)
     )
-    cam_s3 = Camera.look_at((-20.0, -100.0, -10.0), (-20.0, 0.0, -10.0), projection="orthographic", ortho_half_extent=10.0)
+    cam_s3 = Camera.look_at(
+        (-20.0, -100.0, -10.0), (-20.0, 0.0, -10.0), projection="orthographic", ortho_half_extent=10.0
+    )
     png_s3 = sc_s3.render_camera(cam_s3, width=128, height=128, ssaa=1, cavity=False, backend="raster")
     ws, hs, rgbs = decode_png_rgb(png_s3)
     assert count_non_bg(rgbs) == ws * hs, "S3: guard-band clip cracked reverse shared edge!"
@@ -1403,22 +1443,24 @@ def test_regression_b1_b2_b3_b4_b5_b6_bvh4_precision_and_stability() -> None:
     for scale in (1e-7, 1e11):
         sc_scale = Scene.from_mesh(*mr.models.make_box(0.0, scale, 0.0, scale, 0.0, scale))
         for backend in ("raster", "bvh4"):
-            p_sc = sc_scale.render_views(["iso"], width=96, height=96, ssaa=2, cavity=False, backend=backend)["iso"]
+            p_sc = sc_scale.render_views(["iso"], width=96, height=96, ssaa=2, cavity=False, backend=backend)[
+                "iso"
+            ]
             _, _, rgb_sc = decode_png_rgb(p_sc)
             assert count_non_bg(rgb_sc) > 1500, f"B3 ({backend}, scale={scale}): box vanished!"
 
     # B4: Close-up on a huge 1e7 triangle filling only the right half (x >= 0) -> ZERO exterior bloat!
     big = 1.0e7
     sc_b4 = Scene.from_mesh([[0.0, 0.0, -big], [big, 0.0, -big], [0.0, 0.0, big]], [[0, 1, 2]])
-    cam_b4 = Camera.look_at((0.0, -50.0, 0.0), (0.0, 0.0, 0.0), projection="orthographic", ortho_half_extent=10.0)
+    cam_b4 = Camera.look_at(
+        (0.0, -50.0, 0.0), (0.0, 0.0, 0.0), projection="orthographic", ortho_half_extent=10.0
+    )
     r_b4 = sc_b4.render_camera(cam_b4, width=100, height=100, ssaa=1, cavity=False, backend="raster")
     b_b4 = sc_b4.render_camera(cam_b4, width=100, height=100, ssaa=1, cavity=False, backend="bvh4")
     _, _, rgb_r4 = decode_png_rgb(r_b4)
     _, _, rgb_b4 = decode_png_rgb(b_b4)
     # Left half (x < 48) is strictly outside the triangle -> MUST have ZERO hit pixels!
-    leaked_left = sum(
-        1 for y in range(100) for x in range(48) if get_pixel(rgb_b4, 100, x, y) != DEFAULT_BG
-    )
+    leaked_left = sum(1 for y in range(100) for x in range(48) if get_pixel(rgb_b4, 100, x, y) != DEFAULT_BG)
     assert leaked_left == 0, f"B4: BVH4 silhouette bloated {leaked_left} px into empty left half!"
     assert abs(count_non_bg(rgb_r4) - count_non_bg(rgb_b4)) <= 100
 
@@ -1498,15 +1540,24 @@ def test_regression_s2_coplanar_equal_z_determinism() -> None:
     )
     assert sc.triangle_count == 17000
     for backend in ("raster", "bvh4"):
-        p1 = sc.render_views(["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend)["front"]
-        p2 = sc.render_views(["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend)["front"]
+        p1 = sc.render_views(
+            ["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend
+        )["front"]
+        p2 = sc.render_views(
+            ["front"], width=128, height=128, ssaa=2, color_by_part=True, cavity=False, backend=backend
+        )["front"]
         assert p1 == p2, f"S2 ({backend}): non-deterministic output on coplanar triangles!"
         w, h, rgb = decode_png_rgb(p1)
         # Part 0 is steel-blue (B > R), Part 1 is terracotta (R > B + 20) -> Part 0 must win EVERY pixel!
         terracotta = sum(
-            1 for y in range(h) for x in range(w) if get_pixel(rgb, w, x, y)[0] > get_pixel(rgb, w, x, y)[2] + 20
+            1
+            for y in range(h)
+            for x in range(w)
+            if get_pixel(rgb, w, x, y)[0] > get_pixel(rgb, w, x, y)[2] + 20
         )
-        assert terracotta == 0, f"S2 ({backend}): higher-index part 1 beat lower-index part 0 on {terracotta} px!"
+        assert terracotta == 0, (
+            f"S2 ({backend}): higher-index part 1 beat lower-index part 0 on {terracotta} px!"
+        )
 
 
 def test_regression_bug1_1e36_perspective_and_bug3_telephoto_planar_bvh4() -> None:
@@ -1630,8 +1681,16 @@ def test_regression_bug5_micro_1e10_bug7_high_offset_3mf_and_bug8_tilted_zfight(
     dz = 2.0 * math.sin(math.radians(1.0))
     sc_zf = Scene.from_parts(
         [
-            {"id": "big", "vertices": [[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [0.0, 50.0, 0.0]], "triangles": [[0, 1, 2]]},
-            {"id": "small", "vertices": [[-1.0, -1.0, 0.01], [1.0, -1.0, 0.01 + dz], [0.0, 1.0, 0.01]], "triangles": [[0, 1, 2]]},
+            {
+                "id": "big",
+                "vertices": [[-50.0, -50.0, 0.0], [50.0, -50.0, 0.0], [0.0, 50.0, 0.0]],
+                "triangles": [[0, 1, 2]],
+            },
+            {
+                "id": "small",
+                "vertices": [[-1.0, -1.0, 0.01], [1.0, -1.0, 0.01 + dz], [0.0, 1.0, 0.01]],
+                "triangles": [[0, 1, 2]],
+            },
         ]
     )
     rep = sc_zf.detect_z_fighting(plane_tol=0.15, angle_deg=12.0)
@@ -1663,13 +1722,15 @@ def test_positive_top_level_apis_scene_helpers_and_xml_escaping(tmp_path: Path) 
     assert list(rc.keys()) == ["a", "b"]
 
     # Nested dict {"mesh": {"vertices": ..., "triangles": ...}} + missing triangles TypeError
-    nested = mr.render({"id": "nested", "mesh": {"vertices": v0, "triangles": t0}}, views=["front"], width=64, height=64)
+    nested = mr.render(
+        {"id": "nested", "mesh": {"vertices": v0, "triangles": t0}}, views=["front"], width=64, height=64
+    )
     assert nested["front"].startswith(b"\x89PNG\r\n\x1a\n")
     with pytest.raises(TypeError):
         mr.render(v0)
 
     # Scene properties, __repr__, save_blueprint, verify=False, XML-escaped part names
-    special_name = 'part & <test> "quoted" \'single\'\tline'
+    special_name = "part & <test> \"quoted\" 'single'\tline"
     sc = Scene.from_mesh(v0, t0, name=special_name)
     assert sc.vertex_count == 8
     assert sc.center == pytest.approx((5.0, 5.0, 5.0))
@@ -1714,11 +1775,15 @@ def test_negative_camera_validation_and_save_views_no_dir_on_error(tmp_path: Pat
             Camera.focus_box((0, 0, 0), (10, 10, 10), padding=bad_pad)
 
     # LookAt target=None, parallel up (auto-fallback), zero up (rejected), bad ortho_half_extent
-    assert sc.render_camera(Camera.look_at((30, -30, 30)), width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    assert sc.render_camera(Camera.look_at((30, -30, 30)), width=64, height=64).startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
     with pytest.raises(ValueError):
         sc.render_camera(Camera.look_at((0, 0, 20), (0, 0, 0), up=(0, 0, 0)), width=64, height=64)
     # Parallel up falls back gracefully to a perpendicular axis.
-    assert sc.render_camera(Camera.look_at((0, 0, 20), (0, 0, 0), up=(0, 0, 1)), width=64, height=64).startswith(b"\x89PNG\r\n\x1a\n")
+    assert sc.render_camera(
+        Camera.look_at((0, 0, 20), (0, 0, 0), up=(0, 0, 1)), width=64, height=64
+    ).startswith(b"\x89PNG\r\n\x1a\n")
     with pytest.raises(ValueError):
         Camera.look_at((0, -20, 0), (0, 0, 0), projection="orthographic", ortho_half_extent=-1.0)
 
@@ -1740,7 +1805,9 @@ def test_negative_camera_validation_and_save_views_no_dir_on_error(tmp_path: Pat
     )["front"]
     _, _, rgb = decode_png_rgb(png_custom)
     assert get_pixel(rgb, 64, 0, 0) == (10, 20, 30)
-    assert sc.render_views(["front"], width=64, height=64, padding=10.0)["front"].startswith(b"\x89PNG\r\n\x1a\n")
+    assert sc.render_views(["front"], width=64, height=64, padding=10.0)["front"].startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
     with pytest.raises(ValueError):
         sc.render_views(["front"], width=64, height=64, padding=10.1)
     for bad_ssaa in ("2", 1.5, 3):
@@ -1782,3 +1849,148 @@ def test_negative_models_validation_all_primitives() -> None:
         mr.models.make_shovel(handle_length=0.0)
 
 
+def test_version_sync_and_embedded_3mf_colors_roundtrip() -> None:
+    """Verify __version__ sync, Part['color'], <basematerials>/<m:colorgroup>, and backend parity."""
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[3]
+    root_ver = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    cargo_ver = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"][
+        "version"
+    ]
+    assert mr.__version__ == root_ver == cargo_ver
+
+    # 1) Multi-part scene with explicit per-part colors exports to 3MF <basematerials> and reloads cleanly.
+    v1, t1 = mr.models.make_box(-20, -2, -10, 10, 0, 20)
+    v2, t2 = mr.models.make_box(2, 20, -10, 10, 0, 20)
+    sc = Scene.from_parts(
+        [
+            {"id": "left_red", "vertices": v1, "triangles": t1, "color": (220, 40, 40)},
+            {"id": "right_green", "vertices": v2, "triangles": t2, "color": (40, 200, 60)},
+        ]
+    )
+    assert sc.has_embedded_colors is True
+    assert sc.part_colors == [(220, 40, 40), (40, 200, 60)]
+
+    raw_3mf = sc.to_3mf_bytes(verify=True)
+    reopened = Scene.from_3mf_bytes(raw_3mf)
+    assert reopened.has_embedded_colors is True
+    assert reopened.part_colors == [(220, 40, 40), (40, 200, 60)]
+
+    # Render in both raster and bvh4 with color_by_part=False -> left box red, right box green.
+    for backend in ("raster", "bvh4"):
+        png = reopened.render_views(
+            ["front"], width=128, height=128, ssaa=False, cavity=False, color_by_part=False, backend=backend
+        )["front"]
+        w, _, rgb = decode_png_rgb(png)
+        lr, lg, lb = get_pixel(rgb, w, 34, 64)
+        rr, rg, rb = get_pixel(rgb, w, 94, 64)
+        assert lr > lg + 60 and lr > lb + 60, f"left part should be red in {backend}, got {(lr, lg, lb)}"
+        assert rg > rr + 60 and rg > rb + 60, f"right part should be green in {backend}, got {(rr, rg, rb)}"
+
+    # Explicit base_color overrides embedded 3MF colors.
+    png_override = reopened.render_views(
+        ["front"], width=96, height=96, ssaa=False, cavity=False, base_color=(40, 60, 220)
+    )["front"]
+    w, _, rgb_ov = decode_png_rgb(png_override)
+    or_, og, ob = get_pixel(rgb_ov, w, 26, 48)
+    assert ob > or_ + 60 and ob > og + 40
+
+    # 2) Materials Extension <m:colorgroup> with per-triangle override.
+    cg_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter"
+       xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+       xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+       requiredextensions="m">
+  <resources>
+    <m:colorgroup id="1">
+      <m:color color="#2050EE"/>
+      <m:color color="#EEB020"/>
+    </m:colorgroup>
+    <object id="2" type="model" pid="1" pindex="0">{box_xml_body(-10, 10, -10, 10, 0, 20)}</object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"""
+    sc_cg = Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": cg_xml}))
+    assert sc_cg.has_embedded_colors is True
+    assert sc_cg.part_colors == [(0x20, 0x50, 0xEE)]
+
+
+def test_custom_lighting_and_clip_plane_raster_and_bvh4() -> None:
+    """Verify Light presets/custom rigs and ClipPlane cuts work identically across raster & bvh4."""
+    sc = Scene.from_mesh(*mr.models.make_box(-20, 20, -20, 20, 0, 40))
+    cam_ortho = Camera.orbit(35.0, 25.0, projection="orthographic")
+    cam_persp = Camera.orbit(35.0, 25.0, projection="perspective", fov_deg=42.0)
+
+    # All presets work and dramatic/flat differ clearly from default cad.
+    for preset in ("cad", "top", "front", "dramatic", "flat"):
+        assert sc.render_camera(cam_ortho, width=64, height=64, light=preset).startswith(b"\x89PNG\r\n\x1a\n")
+
+    custom_light = mr.Light.custom(
+        key_dir=(1.0, -0.5, 2.0), world_space=True, specular=0.25, shininess=24.0, rim=0.08
+    )
+    cut_y = mr.ClipPlane.axis("y", offset=0.0, flip=False, section_tint=(220, 90, 80))
+    cut_diag = mr.ClipPlane.from_point_normal((0.0, 0.0, 20.0), (1.0, 1.0, 0.0))
+
+    for backend in ("raster", "bvh4"):
+        for cam in (cam_ortho, cam_persp):
+            p_base = sc.render_camera(cam, width=96, height=96, ssaa=False, cavity=False, backend=backend)
+            p_lit = sc.render_camera(
+                cam, width=96, height=96, ssaa=False, cavity=False, backend=backend, light=custom_light
+            )
+            p_cut = sc.render_camera(
+                cam, width=96, height=96, ssaa=False, cavity=False, backend=backend, clip_plane=cut_y
+            )
+            p_diag = sc.render_camera(
+                cam, width=96, height=96, ssaa=False, cavity=False, backend=backend, clip_plane=cut_diag
+            )
+            assert p_base != p_lit
+            assert p_base != p_cut
+            assert p_cut != p_diag
+
+        # Blueprint with clip plane + custom light.
+        bp = sc.render_blueprint(
+            panel_width=128,
+            panel_height=128,
+            ssaa=1,
+            backend=backend,
+            light=mr.Light.preset("top"),
+            clip_plane=cut_y,
+        )
+        assert bp.startswith(b"\x89PNG\r\n\x1a\n")
+
+        # Cutting a solid box in half reveals the custom red section_tint on its interior back wall,
+        # while the uncut top view keeps the normal steel-blue exterior!
+        solid_views = sc.render_views(
+            ["front", "top"],
+            width=128,
+            height=128,
+            ssaa=False,
+            cavity=False,
+            backend=backend,
+            clip_plane=mr.ClipPlane.axis("y", offset=0.0, section_tint=(230, 60, 50)),
+        )
+        w, _, rgb_front = decode_png_rgb(solid_views["front"])
+        _, _, rgb_top = decode_png_rgb(solid_views["top"])
+        # Center of front view looks straight into the cut solid interior -> reddish tint!
+        cr, cg, cb = get_pixel(rgb_front, w, 64, 64)
+        assert cr > cg + 50 and cr > cb + 50, f"Expected tinted interior in {backend}, got {(cr, cg, cb)}"
+        # Kept top face (+Y half, upper half of top view) remains normal blue exterior!
+        tr, tg, tb = get_pixel(rgb_top, w, 64, 44)
+        assert tb > tr + 10, f"Expected normal blue exterior in {backend}, got {(tr, tg, tb)}"
+
+    # Negative validation for Light & ClipPlane.
+    with pytest.raises(ValueError):
+        mr.Light.preset("unknown_preset")
+    with pytest.raises(ValueError):
+        mr.Light.custom(key_dir=(0.0, 0.0, 0.0))
+    with pytest.raises(ValueError):
+        mr.Light.custom(ambient=-0.1)
+    with pytest.raises(ValueError):
+        mr.ClipPlane.axis("q", 0.0)
+    with pytest.raises(ValueError):
+        mr.ClipPlane.plane((0.0, 0.0, 0.0), 0.0)
+    with pytest.raises(TypeError):
+        sc.render_views(["front"], width=32, height=32, light=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        sc.render_views(["front"], width=32, height=32, clip_plane="x:0")  # type: ignore[arg-type]

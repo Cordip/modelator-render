@@ -46,7 +46,9 @@ impl TriRef {
     #[inline(always)]
     pub fn clipped(idx: usize) -> Result<Self, String> {
         if idx >= Self::INDEX_MASK as usize {
-            return Err("Clipped triangle index exceeds 31-bit compact reference limit".to_string());
+            return Err(
+                "Clipped triangle index exceeds 31-bit compact reference limit".to_string(),
+            );
         }
         Ok(Self((idx as u32) | Self::CLIPPED_BIT))
     }
@@ -64,12 +66,20 @@ impl TriRef {
 
 #[inline(always)]
 fn fmin(a: f32, b: f32) -> f32 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 #[inline(always)]
 fn fmax(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// Scalar deterministic depth + triangle-rank tie-breaker (matches SIMD `F32x4::depth_wins_u32`).
@@ -114,7 +124,8 @@ pub fn exceeds_guard_band(
 #[inline(always)]
 fn canonical_clip_edge(a: [f64; 3], b: [f64; 3], axis: usize, bound: f64) -> [f64; 3] {
     let swap = a[axis] > b[axis]
-        || (a[axis] == b[axis] && (a[1 - axis] > b[1 - axis] || (a[1 - axis] == b[1 - axis] && a[2] > b[2])));
+        || (a[axis] == b[axis]
+            && (a[1 - axis] > b[1 - axis] || (a[1 - axis] == b[1 - axis] && a[2] > b[2])));
     let (lo, hi) = if swap { (b, a) } else { (a, b) };
     let denom = hi[axis] - lo[axis];
     if denom == 0.0 || !denom.is_finite() {
@@ -297,7 +308,11 @@ pub fn sample_grid_bbox_fixed(
 
     // RGSS-4 samples live in `[px*64 + 8 ..= px*64 + 56]`; standard grid centers at `px*64 + 32`.
     // Arithmetic right shift `>> 6` is exact Euclidean floor division by 64 in 1 CPU cycle.
-    let (lo_add, hi_sub) = if is_rgss4 { (7i64, 8i64) } else { (31i64, 32i64) };
+    let (lo_add, hi_sub) = if is_rgss4 {
+        (7i64, 8i64)
+    } else {
+        (31i64, 32i64)
+    };
 
     let min_x = ((min_ix + lo_add) >> SUBPIXEL_BITS).max(0);
     let max_x = ((max_ix - hi_sub) >> SUBPIXEL_BITS).min((rw - 1) as i64);
@@ -853,7 +868,8 @@ impl TileStateRgss4 {
                 let z_b0 = tri.z_origin
                     + tri.dz_dx * ((px0 - min_x) as f32)
                     + tri.dz_dy * ((py0 - min_y) as f32);
-                let block_span = (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
+                let block_span =
+                    (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
                 let block_err = z_b0.abs() * 2e-5 + block_span + 1e-6;
                 let block_z_min = z_b0
                     + fmin(0.0, tri.dz_dx * bw_f)
@@ -899,11 +915,10 @@ impl TileStateRgss4 {
                 let mut wrote = false;
                 if e0_min >= 0 && e1_min >= 0 && e2_min >= 0 {
                     let mut zr = z_b0;
-                    let is_full_block =
-                        px0 == tile_x0 + (bx as i32) * 4
-                            && px1 == px0 + 3
-                            && py0 == tile_y0 + (by as i32) * 4
-                            && py1 == py0 + 3;
+                    let is_full_block = px0 == tile_x0 + (bx as i32) * 4
+                        && px1 == px0 + 3
+                        && py0 == tile_y0 + (by as i32) * 4
+                        && py1 == py0 + 3;
                     for py in py0..=py1 {
                         let ly = (py - tile_y0) as usize;
                         let mut z4 = F32x4::splat(zr).add(dz_off);
@@ -1024,12 +1039,24 @@ impl TileStateRgss4 {
                             let idx = ly * 16 + lx;
                             let lp = (ly & 3) * 4 + (lx & 3);
                             for s in 0..4 {
-                                let se0 = e0 + a0_64 * (RGSS4_SUB_X[s] as i64) + b0_64 * (RGSS4_SUB_Y[s] as i64);
-                                let se1 = e1 + a1_64 * (RGSS4_SUB_X[s] as i64) + b1_64 * (RGSS4_SUB_Y[s] as i64);
-                                let se2 = e2 + a2_64 * (RGSS4_SUB_X[s] as i64) + b2_64 * (RGSS4_SUB_Y[s] as i64);
+                                let se0 = e0
+                                    + a0_64 * (RGSS4_SUB_X[s] as i64)
+                                    + b0_64 * (RGSS4_SUB_Y[s] as i64);
+                                let se1 = e1
+                                    + a1_64 * (RGSS4_SUB_X[s] as i64)
+                                    + b1_64 * (RGSS4_SUB_Y[s] as i64);
+                                let se2 = e2
+                                    + a2_64 * (RGSS4_SUB_X[s] as i64)
+                                    + b2_64 * (RGSS4_SUB_Y[s] as i64);
                                 if (se0 | se1 | se2) >= 0 {
-                                    let zs = z + tri.dz_dx * RGSS4_DZ_X[s] + tri.dz_dy * RGSS4_DZ_Y[s];
-                                    if depth_wins_scalar(zs, self.z[idx][s], vis_id, self.vis[idx][s]) {
+                                    let zs =
+                                        z + tri.dz_dx * RGSS4_DZ_X[s] + tri.dz_dy * RGSS4_DZ_Y[s];
+                                    if depth_wins_scalar(
+                                        zs,
+                                        self.z[idx][s],
+                                        vis_id,
+                                        self.vis[idx][s],
+                                    ) {
                                         self.z[idx][s] = zs;
                                         self.vis[idx][s] = vis_id;
                                         self.subtile_cov[st] |= 1u64 << (lp * 4 + s);
@@ -1230,9 +1257,12 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
         let step_x2 = tri.a2 * SP_I32;
         let step_y2 = tri.b2 * SP_I32;
 
-        let e0_lane = I32x4::from_array([0, step_x0, step_x0.wrapping_mul(2), step_x0.wrapping_mul(3)]);
-        let e1_lane = I32x4::from_array([0, step_x1, step_x1.wrapping_mul(2), step_x1.wrapping_mul(3)]);
-        let e2_lane = I32x4::from_array([0, step_x2, step_x2.wrapping_mul(2), step_x2.wrapping_mul(3)]);
+        let e0_lane =
+            I32x4::from_array([0, step_x0, step_x0.wrapping_mul(2), step_x0.wrapping_mul(3)]);
+        let e1_lane =
+            I32x4::from_array([0, step_x1, step_x1.wrapping_mul(2), step_x1.wrapping_mul(3)]);
+        let e2_lane =
+            I32x4::from_array([0, step_x2, step_x2.wrapping_mul(2), step_x2.wrapping_mul(3)]);
         let dz_lane = F32x4::from_array([0.0, tri.dz_dx, tri.dz_dx * 2.0, tri.dz_dx * 3.0]);
 
         for by in by_start..=by_end {
@@ -1258,7 +1288,8 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                 let z_b0 = tri.z_origin
                     + tri.dz_dx * ((px0 - min_x) as f32)
                     + tri.dz_dy * ((py0 - min_y) as f32);
-                let block_span = (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
+                let block_span =
+                    (tri.dz_dx.abs() * (bw_f + 1.0) + tri.dz_dy.abs() * (bh_f + 1.0)) * 1e-4;
                 let block_err = z_b0.abs() * 2e-5 + block_span + 1e-6;
                 let block_z_min =
                     z_b0 + fmin(0.0, tri.dz_dx * bw_f) + fmin(0.0, tri.dz_dy * bh_f) - block_err;
@@ -1309,8 +1340,10 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                             let ly = (py - tile_y0) as usize;
                             let row = ly * TILE_DIM + lx_base;
                             let z4 = F32x4::splat(zr).add(dz_lane);
-                            let z_arr: &mut [f32; 4] = (&mut self.z[row..row + 4]).try_into().unwrap();
-                            let v_arr: &mut [u32; 4] = (&mut self.vis[row..row + 4]).try_into().unwrap();
+                            let z_arr: &mut [f32; 4] =
+                                (&mut self.z[row..row + 4]).try_into().unwrap();
+                            let v_arr: &mut [u32; 4] =
+                                (&mut self.vis[row..row + 4]).try_into().unwrap();
                             let old_z = F32x4::load_slice(z_arr);
                             let pass = F32x4::depth_wins_u32(z4, old_z, vis_id, v_arr);
                             let bits = pass.movemask();
@@ -1381,8 +1414,10 @@ impl<const TILE_DIM: usize, const PIXELS: usize, const SUBTILES: usize>
                         if m_in.movemask() != 0 {
                             let row = ly * TILE_DIM + lx_base;
                             let z4 = F32x4::splat(zr).add(dz_lane);
-                            let z_arr: &mut [f32; 4] = (&mut self.z[row..row + 4]).try_into().unwrap();
-                            let v_arr: &mut [u32; 4] = (&mut self.vis[row..row + 4]).try_into().unwrap();
+                            let z_arr: &mut [f32; 4] =
+                                (&mut self.z[row..row + 4]).try_into().unwrap();
+                            let v_arr: &mut [u32; 4] =
+                                (&mut self.vis[row..row + 4]).try_into().unwrap();
                             let old_z = F32x4::load_slice(z_arr);
                             let pass = m_in.bitand(F32x4::depth_wins_u32(z4, old_z, vis_id, v_arr));
                             let bits = pass.movemask();

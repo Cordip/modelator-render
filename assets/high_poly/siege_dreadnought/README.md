@@ -1,6 +1,6 @@
 # Тяжёлый осадный дредноут-шагоход (Heavy Siege Assault Dreadnought)
 
-> **High-Poly + Ultra 20M · Настольная миниатюра (100% hard-surface, без лица)** · [Скрипт генерации](../../../experiments/miniatures/siege_dreadnought/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
+> **High-Poly + Ultra 20M · Настольная миниатюра (100% hard-surface, без лица)** · [Скрипт генерации](../../../examples/high_poly/siege_dreadnought/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
 
 Тяжёлый штурмовой шагоход-дредноут на круглой тактической подставке: бронированный саркофаг с утопленным шлемом-сенсором, спаренные нагрудные спонсоны, 6-ствольная роторная автопушка с перфорированным кожухом, барабанным магазином и лентой из отдельных патронов, 3-палая гидравлическая клешня с огнемётом, двухтурбинный реактор со шлангами, ноги с гидропоршнями и база с рифлением «чечевица», перфорированной решёткой, трубой и гильзами.
 
@@ -14,7 +14,7 @@
 
 Сборка локально:
 - Standard `.3mf`: `uv run python scripts/build_assets.py --high-poly`
-- Ultra ~20M: `blender --background --factory-startup --python experiments/miniatures/siege_dreadnought/build_model.py -- --ultra`
+- Ultra ~20M: `blender --background --factory-startup --python examples/high_poly/siege_dreadnought/build_model.py -- --ultra`
 
 ## Сравнение рендера Standard (одинаковая камера и палитра)
 

@@ -655,7 +655,7 @@ def export_3mf(parts):
     xml.append("</resources><build>")
     xml.extend(f'<item objectid="{i}"/>' for i in range(1, len(parts) + 1))
     xml.append("</build></model>")
-    with ZipFile(ROOT / "clamp_blender_v2.3mf", "w", ZIP_DEFLATED, compresslevel=4) as archive:
+    with ZipFile(ROOT / "c_clamp.3mf", "w", ZIP_DEFLATED, compresslevel=4) as archive:
         archive.writestr("[Content_Types].xml", types)
         archive.writestr("_rels/.rels", relations)
         archive.writestr("3D/3dmodel.model", "".join(xml))

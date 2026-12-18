@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust fmt, clippy & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on core crate
+        run: cargo clippy -p modelator-render-core --all-targets -- -D warnings
+
+      - name: Run Rust core tests
+        run: cargo test -p modelator-render-core
+
+  python:
+    name: Python tests, lint, types & examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync workspace and build native extension
+        run: uv sync
+
+      - name: Verify version synchronization
+        run: |
+          uv run --no-sync python -c "
+          import tomllib, modelator_render as mr
+          root_v = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']
+          cargo_v = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']
+          assert root_v == cargo_v == mr.__version__, f'Version mismatch: {root_v} vs {cargo_v} vs {mr.__version__}'
+          print('Version OK:', mr.__version__)
+          "
+          uv run --no-sync modelator-render --version
+
+      - name: Run pytest suite
+        run: uv run --no-sync pytest -v
+
+      - name: Run Ruff lint and format checks
+        run: |
+          uv run --no-sync ruff check packages/modelator-render examples/*.py scripts
+          uv run --no-sync ruff format --check packages/modelator-render examples/*.py scripts
+
+      - name: Run Mypy static type checks
+        run: uv run --no-sync mypy packages/modelator-render/python examples/*.py
+
+      - name: Smoke-test examples and low-poly builder
+        run: |
+          uv run --no-sync python scripts/build_assets.py --low-poly
+          uv run --no-sync python examples/01_quickstart_blueprint.py
+          uv run --no-sync python examples/02_free_camera_agent.py
+          uv run --no-sync python examples/03_parts_and_3mf.py

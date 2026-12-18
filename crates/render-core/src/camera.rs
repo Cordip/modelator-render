@@ -96,7 +96,9 @@ fn validate_fov_tan(fov_deg: f32) -> Result<f64, String> {
     }
     let tan_half = ((fov_deg as f64).to_radians() * 0.5).tan();
     if !tan_half.is_finite() || tan_half <= 0.0 {
-        return Err(format!("fov_deg {fov_deg} produces non-representable tangent"));
+        return Err(format!(
+            "fov_deg {fov_deg} produces non-representable tangent"
+        ));
     }
     Ok(tan_half)
 }
@@ -160,7 +162,9 @@ fn fit_perspective_distance(
     let sin_lim = tan_lim / (1.0 + tan_lim * tan_lim).sqrt();
     let dist = (radius * (1.0 + pad)) / sin_lim / zoom;
     if !dist.is_finite() || dist <= 0.0 {
-        return Err("Resolved perspective camera distance overflowed representable range".to_string());
+        return Err(
+            "Resolved perspective camera distance overflowed representable range".to_string(),
+        );
     }
     Ok(dist)
 }
@@ -209,7 +213,11 @@ fn direction_f64_to_unit_vec3(d: [f64; 3]) -> Result<(Vec3, f64), String> {
     if len == 0.0 {
         return Err("Camera position and target cannot be identical".to_string());
     }
-    let u = Vec3::new((d[0] / len) as f32, (d[1] / len) as f32, (d[2] / len) as f32);
+    let u = Vec3::new(
+        (d[0] / len) as f32,
+        (d[1] / len) as f32,
+        (d[2] / len) as f32,
+    );
     if !u.is_finite() {
         return Err("Camera direction is non-finite".to_string());
     }
@@ -350,7 +358,9 @@ impl CameraSpec {
                     ProjectionMode::Orthographic => {
                         let he = fit_ortho_half_extent(scene_aabb, &basis, aspect, pad)? / z;
                         if !he.is_finite() || he <= 0.0 {
-                            return Err("Resolved orthographic half_extent is out of range".to_string());
+                            return Err(
+                                "Resolved orthographic half_extent is out of range".to_string()
+                            );
                         }
                         Ok(ResolvedCamera {
                             basis,
@@ -365,13 +375,19 @@ impl CameraSpec {
                             Some(d) => {
                                 let dd = validate_positive_finite(*d, "distance")? as f64 / z;
                                 if !dd.is_finite() || dd <= 0.0 {
-                                    return Err("Resolved orbit distance is out of range".to_string());
+                                    return Err(
+                                        "Resolved orbit distance is out of range".to_string()
+                                    );
                                 }
                                 dd
                             }
-                            None => {
-                                fit_perspective_distance(scene_aabb, tan_half_fov_y, aspect, pad, z)?
-                            }
+                            None => fit_perspective_distance(
+                                scene_aabb,
+                                tan_half_fov_y,
+                                aspect,
+                                pad,
+                                z,
+                            )?,
                         };
                         let position = [
                             tgt_f64[0] + dir_to_cam.x as f64 * dist,
@@ -431,13 +447,8 @@ impl CameraSpec {
                     }
                     ProjectionMode::Perspective => {
                         let tan_half_fov_y = validate_fov_tan(*fov_deg)?;
-                        let dist = fit_perspective_distance(
-                            &focus_aabb,
-                            tan_half_fov_y,
-                            aspect,
-                            bp,
-                            1.0,
-                        )?;
+                        let dist =
+                            fit_perspective_distance(&focus_aabb, tan_half_fov_y, aspect, bp, 1.0)?;
                         let position = [
                             tgt_f64[0] + dir_to_cam.x as f64 * dist,
                             tgt_f64[1] + dir_to_cam.y as f64 * dist,

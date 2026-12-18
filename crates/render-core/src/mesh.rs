@@ -48,6 +48,28 @@ pub struct PartSpan {
     pub vert_end: usize,
     pub part_index: u32,
     pub name: Option<String>,
+    /// Optional uniform embedded color for this part (e.g. from 3MF `<basematerials>`/`<m:colorgroup>`).
+    pub color: Option<[u8; 3]>,
+}
+
+/// Pack an explicit per-triangle RGB color into a non-zero `u32` (`0` means "unset / inherit").
+#[inline(always)]
+pub const fn pack_tri_color(rgb: [u8; 3]) -> u32 {
+    0x0100_0000 | (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16)
+}
+
+/// Unpack a per-triangle color entry (`0` -> `None`, non-zero -> `Some([r, g, b])`).
+#[inline(always)]
+pub const fn unpack_tri_color(packed: u32) -> Option<[u8; 3]> {
+    if packed == 0 {
+        None
+    } else {
+        Some([
+            (packed & 0xFF) as u8,
+            ((packed >> 8) & 0xFF) as u8,
+            ((packed >> 16) & 0xFF) as u8,
+        ])
+    }
 }
 
 /// Compact indexed triangle mesh scene.
@@ -56,6 +78,9 @@ pub struct Scene {
     pub vertices: Vec<[f32; 3]>,
     pub indices: Vec<[u32; 3]>,
     pub parts: Vec<PartSpan>,
+    /// Optional per-triangle packed RGB overrides (`len() == indices.len()` when non-empty;
+    /// empty when no per-triangle colors exist so uncolored scenes pay zero memory overhead).
+    pub tri_colors: Vec<u32>,
     pub aabb: Aabb,
     pub(crate) accel: SceneAccel,
 }
@@ -202,7 +227,9 @@ impl Scene {
                 vert_end,
                 part_index,
                 name,
+                color: None,
             }],
+            tri_colors: Vec::new(),
             aabb,
             accel: SceneAccel::default(),
         })
@@ -226,8 +253,7 @@ impl Scene {
         if v_count == 0 || t_count == 0 {
             return Err("Mesh contains no triangles".to_string());
         }
-        let _ = u32::try_from(v_count)
-            .map_err(|_| "Vertex count exceeds u32::MAX".to_string())?;
+        let _ = u32::try_from(v_count).map_err(|_| "Vertex count exceeds u32::MAX".to_string())?;
 
         let mut vertices = Vec::with_capacity(v_count);
         for chunk in vertices_flat.chunks_exact(3) {
@@ -247,7 +273,15 @@ impl Scene {
         part_index: u32,
         name: Option<String>,
     ) -> Result<(), String> {
-        self.push_transformed_part(vertices, indices, &Affine3MF::identity(), part_index, name)
+        self.push_transformed_part_colored(
+            vertices,
+            indices,
+            &Affine3MF::identity(),
+            part_index,
+            name,
+            None,
+            None,
+        )
     }
 
     /// Atomically append a transformed part to the scene. On any error, `self.vertices`,
@@ -260,8 +294,35 @@ impl Scene {
         part_index: u32,
         name: Option<String>,
     ) -> Result<(), String> {
+        self.push_transformed_part_colored(
+            vertices, indices, transform, part_index, name, None, None,
+        )
+    }
+
+    /// Atomically append a transformed part with optional uniform part color and/or
+    /// per-triangle packed RGB overrides (`tri_colors.len() == indices.len()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_transformed_part_colored(
+        &mut self,
+        vertices: &[[f32; 3]],
+        indices: &[[u32; 3]],
+        transform: &Affine3MF,
+        part_index: u32,
+        name: Option<String>,
+        part_color: Option<[u8; 3]>,
+        part_tri_colors: Option<&[u32]>,
+    ) -> Result<(), String> {
         if vertices.is_empty() || indices.is_empty() {
             return Err("Part contains no triangles".to_string());
+        }
+        if let Some(tc) = part_tri_colors {
+            if tc.len() != indices.len() {
+                return Err(format!(
+                    "Part triangle color length ({}) does not match triangle count ({})",
+                    tc.len(),
+                    indices.len()
+                ));
+            }
         }
         if !transform.is_finite() {
             return Err("Part transform contains non-finite values".to_string());
@@ -326,6 +387,18 @@ impl Scene {
                 self.aabb.expand(local_aabb.min);
                 self.aabb.expand(local_aabb.max);
                 let tri_end = self.indices.len();
+                let incoming_has_tri_colors =
+                    part_tri_colors.is_some_and(|tc| tc.iter().any(|&c| c != 0));
+                if !self.tri_colors.is_empty() || incoming_has_tri_colors {
+                    if self.tri_colors.is_empty() && tri_start > 0 {
+                        self.tri_colors.resize(tri_start, 0);
+                    }
+                    if let Some(tc) = part_tri_colors {
+                        self.tri_colors.extend_from_slice(tc);
+                    } else {
+                        self.tri_colors.resize(tri_end, 0);
+                    }
+                }
                 self.parts.push(PartSpan {
                     tri_start,
                     tri_end,
@@ -333,6 +406,7 @@ impl Scene {
                     vert_end: new_vert_end,
                     part_index,
                     name,
+                    color: part_color,
                 });
                 self.accel = SceneAccel::default();
                 Ok(())
@@ -344,6 +418,26 @@ impl Scene {
                 Err(err)
             }
         }
+    }
+
+    /// True if any part or triangle carries an embedded color (e.g. from 3MF materials/color groups).
+    pub fn has_embedded_colors(&self) -> bool {
+        !self.tri_colors.is_empty() || self.parts.iter().any(|p| p.color.is_some())
+    }
+
+    /// Resolve embedded color for triangle `tri_idx`, falling back to `part_color`.
+    #[inline(always)]
+    pub fn triangle_embedded_color(
+        &self,
+        tri_idx: usize,
+        part_color: Option<[u8; 3]>,
+    ) -> Option<[u8; 3]> {
+        if let Some(&packed) = self.tri_colors.get(tri_idx) {
+            if let Some(rgb) = unpack_tri_color(packed) {
+                return Some(rgb);
+            }
+        }
+        part_color
     }
 
     /// Structural sanity check for Rust callers who might mutate public `Scene` fields.
@@ -374,6 +468,13 @@ impl Scene {
         }
         if prev_tri_end != self.indices.len() {
             return Err("Scene part spans do not cover all triangles".to_string());
+        }
+        if !self.tri_colors.is_empty() && self.tri_colors.len() != self.indices.len() {
+            return Err(format!(
+                "Scene tri_colors length ({}) does not match triangle count ({})",
+                self.tri_colors.len(),
+                self.indices.len()
+            ));
         }
         Ok(())
     }
@@ -481,14 +582,20 @@ impl Scene {
             .meshlets
             .read()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|(_, opt)| opt.as_ref().map(|m| m.memory_bytes())))
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|(_, opt)| opt.as_ref().map(|m| m.memory_bytes()))
+            })
             .unwrap_or(0);
         let bvh_bytes = self
             .accel
             .bvh4
             .read()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|(_, opt)| opt.as_ref().map(|b| b.memory_bytes())))
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|(_, opt)| opt.as_ref().map(|b| b.memory_bytes()))
+            })
             .unwrap_or(0);
         self.vertices.capacity() * std::mem::size_of::<[f32; 3]>()
             + self.indices.capacity() * std::mem::size_of::<[u32; 3]>()
@@ -590,11 +697,10 @@ impl Scene {
             for i in 0..self.parts.len() {
                 let (min_a, max_a) = part_aabbs[i];
                 let mut overlaps_any = false;
-                for j in 0..self.parts.len() {
+                for (j, &(min_b, max_b)) in part_aabbs.iter().enumerate() {
                     if i == j {
                         continue;
                     }
-                    let (min_b, max_b) = part_aabbs[j];
                     if !(max_a[0] < min_b[0]
                         || max_b[0] < min_a[0]
                         || max_a[1] < min_b[1]
@@ -934,7 +1040,10 @@ fn triangles_overlap_and_close_in_plane(
                 let denom = d_cur - d_nxt;
                 if denom.abs() > 0.0 && denom.is_finite() {
                     let t = (d_cur / denom).clamp(0.0, 1.0);
-                    tmp[out] = [cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1])];
+                    tmp[out] = [
+                        cur[0] + t * (nxt[0] - cur[0]),
+                        cur[1] + t * (nxt[1] - cur[1]),
+                    ];
                     out += 1;
                 }
             }

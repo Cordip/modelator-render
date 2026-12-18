@@ -2,11 +2,11 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use modelator_render_core::camera::{CameraSpec, ProjectionMode};
-use modelator_render_core::math::Vec3;
+use modelator_render_core::math::{Affine3MF, Vec3};
 use modelator_render_core::mesh::Scene;
 use modelator_render_core::rasterizer::{
-    render_blueprint_sheet, render_scene_cameras, render_scene_views, render_single_camera,
-    AaMode, RenderBackend, RenderOptions,
+    render_blueprint_sheet, render_scene_cameras, render_scene_views, render_single_camera, AaMode,
+    ClipPlane, LightConfig, RenderBackend, RenderOptions,
 };
 use modelator_render_core::threemf;
 use pyo3::buffer::PyBuffer;
@@ -42,10 +42,7 @@ fn bytes_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
 }
 
 /// Convert ordered `(name, png_bytes)` pairs into a Python `dict[str, bytes]` preserving order.
-fn to_ordered_py_dict(
-    py: Python<'_>,
-    rendered: Vec<(String, Vec<u8>)>,
-) -> PyResult<Py<PyDict>> {
+fn to_ordered_py_dict(py: Python<'_>, rendered: Vec<(String, Vec<u8>)>) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new_bound(py);
     for (name, bytes) in rendered {
         dict.set_item(name, bytes_to_py(py, &bytes)?)?;
@@ -66,6 +63,8 @@ fn build_options(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
     backend: &str,
+    light: Option<&PyLight>,
+    clip_plane: Option<&PyClipPlane>,
 ) -> PyResult<RenderOptions> {
     let aa_mode = AaMode::from_level(ssaa_level).map_err(PyValueError::new_err)?;
     let render_backend = RenderBackend::from_name(backend).map_err(PyValueError::new_err)?;
@@ -86,6 +85,15 @@ fn build_options(
     }
     if let Some(bc) = base_color {
         opts.base_color = bc;
+        opts.base_color_override = true;
+    }
+    if let Some(l) = light {
+        l.config.validate().map_err(PyValueError::new_err)?;
+        opts.light = l.config;
+    }
+    if let Some(cp) = clip_plane {
+        cp.plane.validate().map_err(PyValueError::new_err)?;
+        opts.clip_plane = Some(cp.plane);
     }
     Ok(opts)
 }
@@ -134,7 +142,9 @@ fn check_native_buffer_format(fmt: &str, expected_code: char, label: &str) -> Py
         && match rest.chars().next() {
             Some(c) if c == expected_code => true,
             // On 64-bit Windows (LLP64), `ctypes.c_uint32` / `array('L')` expose `'L'` (4-byte ulong).
-            Some('L') if expected_code == 'I' && std::mem::size_of::<std::os::raw::c_ulong>() == 4 => {
+            Some('L')
+                if expected_code == 'I' && std::mem::size_of::<std::os::raw::c_ulong>() == 4 =>
+            {
                 true
             }
             _ => false,
@@ -418,6 +428,7 @@ impl BytesHolder {
 fn build_scene_from_parts(
     mut parts: Vec<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
     names: Option<Vec<Option<String>>>,
+    colors: Option<Vec<Option<[u8; 3]>>>,
 ) -> Result<Scene, String> {
     if parts.is_empty() {
         return Err("parts cannot be empty".to_string());
@@ -425,7 +436,10 @@ fn build_scene_from_parts(
     if parts.len() == 1 {
         let (verts, tris) = parts.pop().unwrap();
         let pname = names.and_then(|mut ns| if !ns.is_empty() { ns.remove(0) } else { None });
-        return Scene::from_owned_mesh(verts, tris, 0, pname);
+        let pcol = colors.and_then(|mut cs| if !cs.is_empty() { cs.remove(0) } else { None });
+        let mut s = Scene::from_owned_mesh(verts, tris, 0, pname)?;
+        s.parts[0].color = pcol;
+        return Ok(s);
     }
     let mut s = Scene::new();
     for (idx, (verts, tris)) in parts.into_iter().enumerate() {
@@ -433,9 +447,110 @@ fn build_scene_from_parts(
             .as_ref()
             .and_then(|ns| ns.get(idx))
             .and_then(|o| o.clone());
-        s.push_indexed_part(&verts, &tris, idx as u32, pname)?;
+        let pcol = colors.as_ref().and_then(|cs| cs.get(idx)).and_then(|&o| o);
+        s.push_transformed_part_colored(
+            &verts,
+            &tris,
+            &Affine3MF::identity(),
+            idx as u32,
+            pname,
+            pcol,
+            None,
+        )?;
     }
     Ok(s)
+}
+
+/// Custom directional studio lighting configuration.
+#[pyclass(name = "NativeLight", module = "modelator_render._native")]
+#[derive(Clone)]
+pub struct PyLight {
+    pub config: LightConfig,
+}
+
+#[pymethods]
+impl PyLight {
+    #[staticmethod]
+    fn preset(name: &str) -> PyResult<Self> {
+        let config = LightConfig::preset(name).map_err(PyValueError::new_err)?;
+        Ok(Self { config })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        key_dir=[-0.4609772, 0.5611897, -0.6864553],
+        fill_dir=[0.7196458, -0.249877, -0.6476812],
+        world_space=false,
+        key_intensity=0.62,
+        fill_intensity=0.19,
+        ambient=0.23,
+        specular=0.16,
+        shininess=16.0,
+        rim=0.055,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn custom(
+        key_dir: [f32; 3],
+        fill_dir: [f32; 3],
+        world_space: bool,
+        key_intensity: f32,
+        fill_intensity: f32,
+        ambient: f32,
+        specular: f32,
+        shininess: f32,
+        rim: f32,
+    ) -> PyResult<Self> {
+        let config = LightConfig {
+            key_dir,
+            fill_dir,
+            world_space,
+            key_intensity,
+            fill_intensity,
+            ambient,
+            specular,
+            shininess,
+            rim,
+        };
+        config.validate().map_err(PyValueError::new_err)?;
+        Ok(Self { config })
+    }
+}
+
+/// 3D world-space cross-section clipping plane (`dot(normal, p) >= offset` is kept).
+#[pyclass(name = "NativeClipPlane", module = "modelator_render._native")]
+#[derive(Clone)]
+pub struct PyClipPlane {
+    pub plane: ClipPlane,
+}
+
+#[pymethods]
+impl PyClipPlane {
+    #[staticmethod]
+    #[pyo3(signature = (axis, offset=0.0, flip=false, section_tint=None))]
+    fn axis(axis: &str, offset: f32, flip: bool, section_tint: Option<[u8; 3]>) -> PyResult<Self> {
+        let plane =
+            ClipPlane::axis(axis, offset, flip, section_tint).map_err(PyValueError::new_err)?;
+        Ok(Self { plane })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (normal, offset=0.0, section_tint=None))]
+    fn plane(normal: [f32; 3], offset: f32, section_tint: Option<[u8; 3]>) -> PyResult<Self> {
+        let plane = ClipPlane::new(normal, offset, section_tint).map_err(PyValueError::new_err)?;
+        Ok(Self { plane })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (point, normal, section_tint=None))]
+    fn from_point_normal(
+        point: [f32; 3],
+        normal: [f32; 3],
+        section_tint: Option<[u8; 3]>,
+    ) -> PyResult<Self> {
+        let plane = ClipPlane::from_point_normal(point, normal, section_tint)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { plane })
+    }
 }
 
 /// Camera configuration for free-angle or blueprint rendering.
@@ -630,11 +745,12 @@ impl PyScene {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (parts, names=None))]
+    #[pyo3(signature = (parts, names=None, colors=None))]
     fn from_parts(
         py: Python<'_>,
         parts: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
         names: Option<Vec<Option<String>>>,
+        colors: Option<Vec<Option<[u8; 3]>>>,
     ) -> PyResult<Self> {
         if parts.is_empty() {
             return Err(PyValueError::new_err("parts cannot be empty"));
@@ -646,7 +762,7 @@ impl PyScene {
             extracted.push((v, t));
         }
         let scene = py
-            .allow_threads(|| build_scene_from_parts(extracted, names))
+            .allow_threads(|| build_scene_from_parts(extracted, names, colors))
             .map_err(PyValueError::new_err)?;
         Ok(Self { scene })
     }
@@ -713,6 +829,20 @@ impl PyScene {
     }
 
     #[getter]
+    fn part_colors(&self) -> Vec<Option<(u8, u8, u8)>> {
+        self.scene
+            .parts
+            .iter()
+            .map(|p| p.color.map(|c| (c[0], c[1], c[2])))
+            .collect()
+    }
+
+    #[getter]
+    fn has_embedded_colors(&self) -> bool {
+        self.scene.has_embedded_colors()
+    }
+
+    #[getter]
     fn memory_bytes(&self) -> usize {
         self.scene.memory_bytes()
     }
@@ -761,7 +891,7 @@ impl PyScene {
         Ok(dict.unbind())
     }
 
-    #[pyo3(signature = (views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+    #[pyo3(signature = (views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
     #[allow(clippy::too_many_arguments)]
     fn render_views(
         &self,
@@ -778,6 +908,8 @@ impl PyScene {
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
         backend: &str,
+        light: Option<&PyLight>,
+        clip_plane: Option<&PyClipPlane>,
     ) -> PyResult<Py<PyDict>> {
         let view_list = resolve_views(views)?;
         let opts = build_options(
@@ -792,6 +924,8 @@ impl PyScene {
             background,
             base_color,
             backend,
+            light,
+            clip_plane,
         )?;
         let rendered = py
             .allow_threads(|| render_scene_views(&self.scene, &view_list, &opts))
@@ -799,7 +933,7 @@ impl PyScene {
         to_ordered_py_dict(py, rendered)
     }
 
-    #[pyo3(signature = (camera, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+    #[pyo3(signature = (camera, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
     #[allow(clippy::too_many_arguments)]
     fn render_camera(
         &self,
@@ -816,6 +950,8 @@ impl PyScene {
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
         backend: &str,
+        light: Option<&PyLight>,
+        clip_plane: Option<&PyClipPlane>,
     ) -> PyResult<Py<PyBytes>> {
         let spec = camera.spec.clone();
         let opts = build_options(
@@ -830,6 +966,8 @@ impl PyScene {
             background,
             base_color,
             backend,
+            light,
+            clip_plane,
         )?;
         let bytes = py
             .allow_threads(|| render_single_camera(&self.scene, &spec, &opts))
@@ -837,7 +975,7 @@ impl PyScene {
         bytes_to_py(py, &bytes)
     }
 
-    #[pyo3(signature = (cameras, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+    #[pyo3(signature = (cameras, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
     #[allow(clippy::too_many_arguments)]
     fn render_cameras(
         &self,
@@ -854,6 +992,8 @@ impl PyScene {
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
         backend: &str,
+        light: Option<&PyLight>,
+        clip_plane: Option<&PyClipPlane>,
     ) -> PyResult<Py<PyDict>> {
         let cam_list: Vec<(String, CameraSpec)> = cameras
             .into_iter()
@@ -871,6 +1011,8 @@ impl PyScene {
             background,
             base_color,
             backend,
+            light,
+            clip_plane,
         )?;
         let rendered = py
             .allow_threads(|| render_scene_cameras(&self.scene, &cam_list, &opts))
@@ -878,7 +1020,7 @@ impl PyScene {
         to_ordered_py_dict(py, rendered)
     }
 
-    #[pyo3(signature = (views=None, panel_width=512, panel_height=512, padding=0.15, ssaa=None, color_by_part=true, show_labels=true, show_grid=true, backface_culling=false, cavity=true, background=None, base_color=None, backend="auto"))]
+    #[pyo3(signature = (views=None, panel_width=512, panel_height=512, padding=0.15, ssaa=None, color_by_part=true, show_labels=true, show_grid=true, backface_culling=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
     #[allow(clippy::too_many_arguments)]
     fn render_blueprint(
         &self,
@@ -896,6 +1038,8 @@ impl PyScene {
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
         backend: &str,
+        light: Option<&PyLight>,
+        clip_plane: Option<&PyClipPlane>,
     ) -> PyResult<Py<PyBytes>> {
         let panel_views: [String; 4] = match views {
             Some(v) => {
@@ -920,6 +1064,8 @@ impl PyScene {
             background,
             base_color,
             backend,
+            light,
+            clip_plane,
         )?;
         let bytes = py
             .allow_threads(|| render_blueprint_sheet(&self.scene, &panel_views, &opts, show_labels))
@@ -930,7 +1076,7 @@ impl PyScene {
 
 /// Render a single triangle mesh `(vertices, triangles)` into orthographic PNG views.
 #[pyfunction]
-#[pyo3(signature = (vertices, triangles, views=None, width=512, height=512, padding=0.15, ssaa=None, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+#[pyo3(signature = (vertices, triangles, views=None, width=512, height=512, padding=0.15, ssaa=None, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
 #[allow(clippy::too_many_arguments)]
 fn render(
     py: Python<'_>,
@@ -947,6 +1093,8 @@ fn render(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
     backend: &str,
+    light: Option<&PyLight>,
+    clip_plane: Option<&PyClipPlane>,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
     let opts = build_options(
@@ -961,6 +1109,8 @@ fn render(
         background,
         base_color,
         backend,
+        light,
+        clip_plane,
     )?;
     let verts = extract_vertices_any(py, vertices)?;
     let tris = extract_triangles_any(py, triangles)?;
@@ -975,7 +1125,7 @@ fn render(
 
 /// Render multiple parts `[(vertices, triangles), ...]` in one shared scale.
 #[pyfunction]
-#[pyo3(signature = (parts, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=true, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+#[pyo3(signature = (parts, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=true, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
 #[allow(clippy::too_many_arguments)]
 fn render_parts(
     py: Python<'_>,
@@ -992,6 +1142,8 @@ fn render_parts(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
     backend: &str,
+    light: Option<&PyLight>,
+    clip_plane: Option<&PyClipPlane>,
 ) -> PyResult<Py<PyDict>> {
     if parts.is_empty() {
         return Err(PyValueError::new_err("parts cannot be empty"));
@@ -1009,6 +1161,8 @@ fn render_parts(
         background,
         base_color,
         backend,
+        light,
+        clip_plane,
     )?;
     let mut extracted = Vec::with_capacity(parts.len());
     for (v_obj, t_obj) in parts {
@@ -1018,7 +1172,7 @@ fn render_parts(
     }
     let rendered = py
         .allow_threads(|| {
-            let scene = build_scene_from_parts(extracted, None)?;
+            let scene = build_scene_from_parts(extracted, None, None)?;
             render_scene_views(&scene, &view_list, &opts)
         })
         .map_err(PyValueError::new_err)?;
@@ -1027,7 +1181,7 @@ fn render_parts(
 
 /// Render a `.3mf` file from disk into orthographic PNG views (streams directly from File).
 #[pyfunction]
-#[pyo3(signature = (path, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+#[pyo3(signature = (path, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
 #[allow(clippy::too_many_arguments)]
 fn render_3mf(
     py: Python<'_>,
@@ -1044,6 +1198,8 @@ fn render_3mf(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
     backend: &str,
+    light: Option<&PyLight>,
+    clip_plane: Option<&PyClipPlane>,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
     let opts = build_options(
@@ -1058,6 +1214,8 @@ fn render_3mf(
         background,
         base_color,
         backend,
+        light,
+        clip_plane,
     )?;
     let rendered = py.allow_threads(move || {
         let file = File::open(&path).map_err(PyErr::from)?;
@@ -1069,7 +1227,7 @@ fn render_3mf(
 
 /// Render a `.3mf` archive directly from in-memory bytes (`Model3MF.bytes`).
 #[pyfunction]
-#[pyo3(signature = (data, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
+#[pyo3(signature = (data, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto", light=None, clip_plane=None))]
 #[allow(clippy::too_many_arguments)]
 fn render_3mf_bytes(
     py: Python<'_>,
@@ -1086,6 +1244,8 @@ fn render_3mf_bytes(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
     backend: &str,
+    light: Option<&PyLight>,
+    clip_plane: Option<&PyClipPlane>,
 ) -> PyResult<Py<PyDict>> {
     let holder = BytesHolder::from_py(data)?;
     let view_list = resolve_views(views)?;
@@ -1101,6 +1261,8 @@ fn render_3mf_bytes(
         background,
         base_color,
         backend,
+        light,
+        clip_plane,
     )?;
     let rendered = match holder {
         BytesHolder::PyImmutable(pb) => {
@@ -1123,7 +1285,10 @@ fn render_3mf_bytes(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyCamera>()?;
+    m.add_class::<PyLight>()?;
+    m.add_class::<PyClipPlane>()?;
     m.add_class::<PyScene>()?;
     m.add_function(wrap_pyfunction!(render, m)?)?;
     m.add_function(wrap_pyfunction!(render_parts, m)?)?;

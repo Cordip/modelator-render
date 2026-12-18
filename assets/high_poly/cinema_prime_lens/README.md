@@ -1,6 +1,6 @@
 # Мануальный кинообъектив (Cinema Prime Lens)
 
-> **High-Poly · Кинооптика** · [Скрипт генерации](../../../experiments/hard_surface_trio/cinema_prime_lens/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
+> **High-Poly · Кинооптика** · [Скрипт генерации](../../../examples/high_poly/cinema_prime_lens/build_model.py) · [Раздел `high_poly`](../README.md) · [Каталог всех ассетов](../../README.md)
 
 Компактный кинообъектив с 3-лепестковым байонетом, двумя зубчатыми кольцами follow-focus (модуль 0.8), рычагом фокусировки, 4-лепестковой блендой, концентрическими светозащитными рёбрами и выпуклой передней линзой.
 

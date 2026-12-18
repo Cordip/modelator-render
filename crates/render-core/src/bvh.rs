@@ -18,7 +18,8 @@ use crate::math::{Aabb, Vec3};
 use crate::mesh::Scene;
 use crate::png_stream::StreamingPngEncoder;
 use crate::rasterizer::{
-    apply_cad_cavity_band, pack_rgb, part_color, shade_triangle, AaMode, RenderOptions,
+    apply_cad_cavity_band, pack_rgb, resolve_tri_color, shade_triangle, AaMode, ClipPlane,
+    RenderOptions, ResolvedLight,
 };
 use crate::simd_rast::F32x4;
 
@@ -202,9 +203,21 @@ fn partition_sah(prims: &mut [BuildPrim], depth: usize) -> (Aabb, usize) {
         extents[2].is_finite() && extents[2] > 0.0,
     ];
     let scales = [
-        if active_axis[0] { (SAH_BINS as f32) / extents[0] } else { 0.0 },
-        if active_axis[1] { (SAH_BINS as f32) / extents[1] } else { 0.0 },
-        if active_axis[2] { (SAH_BINS as f32) / extents[2] } else { 0.0 },
+        if active_axis[0] {
+            (SAH_BINS as f32) / extents[0]
+        } else {
+            0.0
+        },
+        if active_axis[1] {
+            (SAH_BINS as f32) / extents[1]
+        } else {
+            0.0
+        },
+        if active_axis[2] {
+            (SAH_BINS as f32) / extents[2]
+        } else {
+            0.0
+        },
     ];
 
     // Single pass accumulates all 3 axis histograms simultaneously (§10.5).
@@ -241,7 +254,11 @@ fn partition_sah(prims: &mut [BuildPrim], depth: usize) -> (Aabb, usize) {
                 acc_b = aabb_union(acc_b, bin_bounds[axis][i]);
             }
             left_count[i] = acc_c;
-            left_area[i] = if acc_c > 0 { aabb_surface_area(&acc_b) } else { 0.0 };
+            left_area[i] = if acc_c > 0 {
+                aabb_surface_area(&acc_b)
+            } else {
+                0.0
+            };
         }
 
         let mut right_b = Aabb::empty();
@@ -357,7 +374,8 @@ fn build_bvh2_parallel(
 
     let (left_slice, right_slice) = prims.split_at_mut(mid);
     let (left_nodes, right_nodes) = thread::scope(|s| {
-        let hl = s.spawn(move || build_bvh2_parallel(left_slice, base_offset, depth + 1, par_depth - 1));
+        let hl =
+            s.spawn(move || build_bvh2_parallel(left_slice, base_offset, depth + 1, par_depth - 1));
         let rn = build_bvh2_parallel(right_slice, base_offset + mid, depth + 1, par_depth - 1);
         let ln = hl.join().expect("BVH2 build worker panicked");
         (ln, rn)
@@ -512,8 +530,10 @@ fn eval_axis_slab(
         1 => {
             // Exact parallel ray (`dir == +0.0` or `-0.0`): pass inclusively iff `min <= orig <= max`.
             let inside = min_v.cmple(orig4).bitand(orig4.cmple(max_v));
-            let tmin = inside.select_f32(F32x4::splat(f32::NEG_INFINITY), F32x4::splat(f32::INFINITY));
-            let tmax = inside.select_f32(F32x4::splat(f32::INFINITY), F32x4::splat(f32::NEG_INFINITY));
+            let tmin =
+                inside.select_f32(F32x4::splat(f32::NEG_INFINITY), F32x4::splat(f32::INFINITY));
+            let tmax =
+                inside.select_f32(F32x4::splat(f32::INFINITY), F32x4::splat(f32::NEG_INFINITY));
             (tmin, tmax)
         }
         _ => (F32x4::splat(f32::NEG_INFINITY), F32x4::splat(f32::INFINITY)),
@@ -605,7 +625,9 @@ impl Bvh4 {
                 {
                     let base_ti = ci * chunk_size;
                     s.spawn(move || {
-                        for (off, (dst, &tri)) in dst_chunk.iter_mut().zip(idx_chunk.iter()).enumerate() {
+                        for (off, (dst, &tri)) in
+                            dst_chunk.iter_mut().zip(idx_chunk.iter()).enumerate()
+                        {
                             *dst = build_prim_for(base_ti + off, tri);
                         }
                     });
@@ -660,21 +682,26 @@ impl Bvh4 {
     /// Uses full `f64` scale-invariant Möller-Trumbore (`B2`, `B3`, `B4`), deterministic `tri_idx`
     /// tie-breaking (`S2`), exact parallel slabs (`B1`), and unbounded spill stack (`B5`).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn intersect_ray(
         &self,
         scene: &Scene,
         orig_rel_f64: [f64; 3],
         dir_ctx: &RayDirCtx,
         t_min_d: f64,
+        t_max_d: f64,
         backface_culling: bool,
         scratch: &mut TraversalScratch,
     ) -> Option<(f64, u32)> {
+        if t_min_d > t_max_d {
+            return None;
+        }
         let ox4 = F32x4::splat(orig_rel_f64[0] as f32);
         let oy4 = F32x4::splat(orig_rel_f64[1] as f32);
         let oz4 = F32x4::splat(orig_rel_f64[2] as f32);
         let tmin4 = F32x4::splat(t_min_d as f32);
 
-        let mut t_best_d = f64::INFINITY;
+        let mut t_best_d = t_max_d;
         let mut hit_tri = u32::MAX;
 
         let mut inline_stack = [(0u32, 0.0f32); 64];
@@ -770,7 +797,8 @@ impl Bvh4 {
                             orig_rel_f64[1] - v0[1],
                             orig_rel_f64[2] - v0[2],
                         ];
-                        let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+                        let u =
+                            (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
                         if !(0.0..=1.0).contains(&u) {
                             continue;
                         }
@@ -808,7 +836,8 @@ impl Bvh4 {
                             (orig_rel_f64[1] - v0[1]) * inv_scale,
                             (orig_rel_f64[2] - v0[2]) * inv_scale,
                         ];
-                        let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+                        let u =
+                            (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
                         if !(0.0..=1.0).contains(&u) {
                             continue;
                         }
@@ -823,7 +852,13 @@ impl Bvh4 {
                         }
                         (s2[0] * qvec[0] + s2[1] * qvec[1] + s2[2] * qvec[2]) * inv_det * max_e
                     };
-                    if t >= t_min_d && (t < t_best_d || (t == t_best_d && ti < hit_tri)) {
+                    if t >= t_min_d
+                        && (if hit_tri == u32::MAX {
+                            t <= t_best_d
+                        } else {
+                            t < t_best_d || (t == t_best_d && ti < hit_tri)
+                        })
+                    {
                         t_best_d = t;
                         hit_tri = ti;
                     }
@@ -870,11 +905,11 @@ impl Bvh4 {
             let enters = t_enter.to_array();
             let mut hits = [(0u32, 0.0f32); 4];
             let mut nh = 0usize;
-            for lane in 0..4 {
+            for (lane, &enter_t) in enters.iter().enumerate() {
                 if (mask & (1u32 << lane)) != 0 {
                     let c = node.child[lane];
                     if c != CHILD_EMPTY {
-                        hits[nh] = (c, enters[lane]);
+                        hits[nh] = (c, enter_t);
                         nh += 1;
                     }
                 }
@@ -929,7 +964,10 @@ pub(crate) struct BvhViewCtx {
     height: usize,
     bg_packed: u32,
     pub(crate) grid: Option<OrthoGrid>,
-    part_ends: Vec<(usize, u32)>,
+    part_ends: Vec<(usize, u32, Option<[u8; 3]>)>,
+    has_part_colors: bool,
+    light: ResolvedLight,
+    clip_plane: Option<ClipPlane>,
     ox_w: f64,
     oy_w: f64,
     oz_w: f64,
@@ -960,11 +998,14 @@ impl BvhViewCtx {
         } else {
             None
         };
-        let part_ends: Vec<(usize, u32)> = scene
+        let has_part_colors = scene.parts.iter().any(|p| p.color.is_some());
+        let part_ends: Vec<(usize, u32, Option<[u8; 3]>)> = scene
             .parts
             .iter()
-            .map(|p| (p.tri_end, p.part_index))
+            .map(|p| (p.tri_end, p.part_index, p.color))
             .collect();
+        let light = opts.light.resolve(&cam.basis);
+        let clip_plane = opts.clip_plane.map(|cp| cp.normalized());
         let [ox_w, oy_w, oz_w] = cam.origin;
         let rel_cam = [
             ox_w - bvh.origin_offset[0],
@@ -1008,6 +1049,9 @@ impl BvhViewCtx {
             bg_packed,
             grid,
             part_ends,
+            has_part_colors,
+            light,
+            clip_plane,
             ox_w,
             oy_w,
             oz_w,
@@ -1033,29 +1077,50 @@ impl BvhViewCtx {
     }
 
     #[inline(always)]
-    fn shade_tri(&self, scene: &Scene, opts: &RenderOptions, tri_idx: u32, cache: &mut BvhShadeCache) -> u32 {
+    fn shade_tri(
+        &self,
+        scene: &Scene,
+        opts: &RenderOptions,
+        tri_idx: u32,
+        cache: &mut BvhShadeCache,
+    ) -> u32 {
         let slot = ((tri_idx.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63;
         if cache.keys[slot] == tri_idx {
             return cache.vals[slot];
         }
         let ti = tri_idx as usize;
         let [i0, i1, i2] = scene.indices[ti];
-        let p_idx = if !opts.color_by_part || self.part_ends.is_empty() {
-            0
-        } else if self.part_ends.len() == 1 {
-            self.part_ends[0].1
-        } else {
-            let pos = cache.part_cursor;
-            let start = if pos == 0 { 0 } else { self.part_ends[pos - 1].0 };
-            if pos < self.part_ends.len() && ti >= start && ti < self.part_ends[pos].0 {
-                self.part_ends[pos].1
+        let (p_idx, p_col) =
+            if (!opts.color_by_part && !self.has_part_colors) || self.part_ends.is_empty() {
+                (0, None)
+            } else if self.part_ends.len() == 1 {
+                (self.part_ends[0].1, self.part_ends[0].2)
             } else {
-                let np = self.part_ends.partition_point(|&(end, _)| end <= ti);
-                cache.part_cursor = np;
-                self.part_ends.get(np).map_or(0, |&(_, p)| p)
-            }
-        };
-        let base = part_color(p_idx, opts.color_by_part, opts.base_color);
+                let pos = cache.part_cursor;
+                let start = if pos == 0 {
+                    0
+                } else {
+                    self.part_ends[pos - 1].0
+                };
+                if pos < self.part_ends.len() && ti >= start && ti < self.part_ends[pos].0 {
+                    (self.part_ends[pos].1, self.part_ends[pos].2)
+                } else {
+                    let np = self.part_ends.partition_point(|&(end, _, _)| end <= ti);
+                    cache.part_cursor = np;
+                    self.part_ends
+                        .get(np)
+                        .map_or((0, None), |&(_, p, c)| (p, c))
+                }
+            };
+        let base = resolve_tri_color(
+            scene,
+            ti,
+            p_idx,
+            p_col,
+            opts.color_by_part,
+            opts.base_color,
+            opts.base_color_override,
+        );
         let to_cam = |p: [f32; 3]| -> Vec3 {
             let dx = p[0] as f64 - self.ox_w;
             let dy = p[1] as f64 - self.oy_w;
@@ -1075,7 +1140,16 @@ impl BvhViewCtx {
         let c0 = to_cam(scene.vertices[i0 as usize]);
         let c1 = to_cam(scene.vertices[i1 as usize]);
         let c2 = to_cam(scene.vertices[i2 as usize]);
-        let col = shade_triangle(c0, c1, c2, base, self.is_persp).unwrap_or_else(|| {
+        let col = shade_triangle(
+            c0,
+            c1,
+            c2,
+            base,
+            self.is_persp,
+            &self.light,
+            self.clip_plane.as_ref(),
+        )
+        .unwrap_or_else(|| {
             pack_rgb([
                 (base[0] as f32 * 0.5) as u8,
                 (base[1] as f32 * 0.5) as u8,
@@ -1085,6 +1159,39 @@ impl BvhViewCtx {
         cache.keys[slot] = tri_idx;
         cache.vals[slot] = col;
         col
+    }
+
+    #[inline(always)]
+    fn clip_ray_interval(
+        cp: &ClipPlane,
+        orig_world: [f64; 3],
+        dir_world: [f64; 3],
+        mut t_min: f64,
+        mut t_max: f64,
+    ) -> Option<(f64, f64)> {
+        let s0 = cp.signed_dist_f64(orig_world);
+        let sd = cp.normal[0] as f64 * dir_world[0]
+            + cp.normal[1] as f64 * dir_world[1]
+            + cp.normal[2] as f64 * dir_world[2];
+        if sd.abs() <= 1e-15 {
+            if s0 < 0.0 {
+                return None;
+            }
+            return Some((t_min, t_max));
+        }
+        let t_hit = -s0 / sd;
+        if sd > 0.0 {
+            if t_hit > t_min {
+                t_min = t_hit;
+            }
+        } else if t_hit < t_max {
+            t_max = t_hit;
+        }
+        if t_min > t_max {
+            None
+        } else {
+            Some((t_min, t_max))
+        }
     }
 
     #[inline(always)]
@@ -1105,11 +1212,28 @@ impl BvhViewCtx {
                 self.rel_cam[1] + self.basis.right.y as f64 * u + self.basis.up.y as f64 * v,
                 self.rel_cam[2] + self.basis.right.z as f64 * u + self.basis.up.z as f64 * v,
             ];
+            let (t_min, t_max) = if let Some(ref cp) = self.clip_plane {
+                let orig_world = [
+                    self.ox_w + self.basis.right.x as f64 * u + self.basis.up.x as f64 * v,
+                    self.oy_w + self.basis.right.y as f64 * u + self.basis.up.y as f64 * v,
+                    self.oz_w + self.basis.right.z as f64 * u + self.basis.up.z as f64 * v,
+                ];
+                Self::clip_ray_interval(
+                    cp,
+                    orig_world,
+                    self.ortho_dir_ctx.dir_f64,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                )?
+            } else {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            };
             let (t, tri_idx) = bvh.intersect_ray(
                 scene,
                 orig_rel,
                 &self.ortho_dir_ctx,
-                f64::NEG_INFINITY,
+                t_min,
+                t_max,
                 opts.backface_culling,
                 scratch,
             )?;
@@ -1117,7 +1241,7 @@ impl BvhViewCtx {
         } else {
             let rx = (sx - self.hw) / self.persp_fx;
             let ry = (self.hh - sy) / self.persp_fy;
-            let dir_ctx = RayDirCtx::from_dir([
+            let dir_world = [
                 self.basis.right.x as f64 * rx
                     + self.basis.up.x as f64 * ry
                     + self.basis.forward.x as f64,
@@ -1127,12 +1251,25 @@ impl BvhViewCtx {
                 self.basis.right.z as f64 * rx
                     + self.basis.up.z as f64 * ry
                     + self.basis.forward.z as f64,
-            ]);
+            ];
+            let (t_min, t_max) = if let Some(ref cp) = self.clip_plane {
+                Self::clip_ray_interval(
+                    cp,
+                    [self.ox_w, self.oy_w, self.oz_w],
+                    dir_world,
+                    self.persp_near,
+                    f64::INFINITY,
+                )?
+            } else {
+                (self.persp_near, f64::INFINITY)
+            };
+            let dir_ctx = RayDirCtx::from_dir(dir_world);
             let (t, tri_idx) = bvh.intersect_ray(
                 scene,
                 self.rel_cam,
                 &dir_ctx,
-                self.persp_near,
+                t_min,
+                t_max,
                 opts.backface_culling,
                 scratch,
             )?;
@@ -1206,8 +1343,12 @@ impl BvhViewCtx {
                                 Some((zd, ti)) => {
                                     if zd.is_finite() {
                                         z_sum += zd;
-                                        if zd < z_min { z_min = zd; }
-                                        if zd > z_max { z_max = zd; }
+                                        if zd < z_min {
+                                            z_min = zd;
+                                        }
+                                        if zd > z_max {
+                                            z_max = zd;
+                                        }
                                         z_cnt += 1;
                                     }
                                     self.shade_tri(scene, opts, ti, &mut cache)
@@ -1248,19 +1389,24 @@ impl BvhViewCtx {
                             let sy = py as f64 + (sy_i as f64 + 0.5) * 0.25;
                             for sx_i in 0..4 {
                                 let sx = px as f64 + (sx_i as f64 + 0.5) * 0.25;
-                                let c = match self.trace_sample(scene, bvh, opts, sx, sy, &mut scratch)
-                                {
-                                    Some((zd, ti)) => {
-                                        if zd.is_finite() {
-                                            z_sum += zd;
-                                            if zd < z_min { z_min = zd; }
-                                            if zd > z_max { z_max = zd; }
-                                            z_cnt += 1;
+                                let c =
+                                    match self.trace_sample(scene, bvh, opts, sx, sy, &mut scratch)
+                                    {
+                                        Some((zd, ti)) => {
+                                            if zd.is_finite() {
+                                                z_sum += zd;
+                                                if zd < z_min {
+                                                    z_min = zd;
+                                                }
+                                                if zd > z_max {
+                                                    z_max = zd;
+                                                }
+                                                z_cnt += 1;
+                                            }
+                                            self.shade_tri(scene, opts, ti, &mut cache)
                                         }
-                                        self.shade_tri(scene, opts, ti, &mut cache)
-                                    }
-                                    None => bg,
-                                };
+                                        None => bg,
+                                    };
                                 sr += c & 0xFF;
                                 sg += (c >> 8) & 0xFF;
                                 sb += (c >> 16) & 0xFF;
@@ -1301,7 +1447,7 @@ impl BvhViewCtx {
         wh: usize,
         max_threads: usize,
         rgb: &mut [u8],
-        mut z: Option<&mut [f32]>,
+        z: Option<&mut [f32]>,
         dst_stride_px: usize,
         dst_x_off: usize,
     ) {
@@ -1323,7 +1469,7 @@ impl BvhViewCtx {
         let rows_per_t = wh.div_ceil(n_threads);
         thread::scope(|s| {
             let mut rgb_rem = &mut rgb[..wh * dst_stride_px * 3];
-            let mut z_rem = z.as_deref_mut().map(|zb| &mut zb[..wh * dst_stride_px]);
+            let mut z_rem = z.map(|zb| &mut zb[..wh * dst_stride_px]);
             let mut cur_y = y0;
             let end_y = y0 + wh;
             while cur_y < end_y {
@@ -1370,18 +1516,7 @@ impl BvhViewCtx {
         rgb: &mut [u8],
         z: Option<&mut [f32]>,
     ) {
-        self.trace_window_into_stride(
-            scene,
-            bvh,
-            opts,
-            y0,
-            wh,
-            max_threads,
-            rgb,
-            z,
-            self.width,
-            0,
-        );
+        self.trace_window_into_stride(scene, bvh, opts, y0, wh, max_threads, rgb, z, self.width, 0);
     }
 }
 
@@ -1569,7 +1704,17 @@ pub(crate) fn render_bvh4_to_rgb_strips(
         } else {
             None
         };
-        apply_cad_cavity_band(&mut rgb, width, 0, width, None, z_buf, height, None, persp_fy_opt);
+        apply_cad_cavity_band(
+            &mut rgb,
+            width,
+            0,
+            width,
+            None,
+            z_buf,
+            height,
+            None,
+            persp_fy_opt,
+        );
     }
     if let Some(ref g) = ctx.grid {
         g.draw_labels_in_band(&mut rgb, width, 0, 0, height, reserve_bottom_px);

@@ -10,13 +10,14 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::math::{Affine3MF, Vec3};
-use crate::mesh::Scene;
+use crate::mesh::{pack_tri_color, unpack_tri_color, Scene};
 
 pub const MAX_COMPONENT_DEPTH: usize = 32;
 pub const MAX_TOTAL_TRIANGLES: usize = 20_000_000;
 pub const MAX_TOTAL_VERTICES: usize = 20_000_000;
 
 const CORE_NS: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+const MATERIALS_NS: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/material/2015/02";
 const RELS_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/relationships";
 const REL_TYPE_3DMODEL: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
 
@@ -159,12 +160,24 @@ impl<R: BufRead> BufRead for EventBoundedBufRead<R> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TriPropRef {
+    tri_idx: usize,
+    pid: Option<u32>,
+    p1: u32,
+    p2: Option<u32>,
+    p3: Option<u32>,
+}
+
 #[derive(Default)]
 struct ObjectDef {
     vertices: Vec<[f32; 3]>,
     triangles: Vec<[u32; 3]>,
     components: Vec<(u32, Affine3MF)>,
     name: Option<String>,
+    pid: Option<u32>,
+    pindex: Option<u32>,
+    tri_props: Vec<TriPropRef>,
     has_mesh: bool,
     has_vertices: bool,
     has_triangles: bool,
@@ -180,6 +193,8 @@ struct BuildItem {
 enum XmlNode {
     Model,
     Resources,
+    BaseMaterials,
+    ColorGroup,
     Object,
     Mesh,
     Vertices,
@@ -222,7 +237,7 @@ pub fn parse_3mf_reader_with_limits<R: Read + Seek>(
         .by_index(entry_idx)
         .map_err(|e| format!("Failed opening .model entry: {e}"))?;
     let limited = LimitedReader::new(file, limits.max_model_xml_bytes, ".model XML");
-    let buf_cap = limits.max_event_bytes.min(16 * 1024).max(1024);
+    let buf_cap = limits.max_event_bytes.clamp(1024, 16 * 1024);
     let buf_reader = EventBoundedBufRead::new(
         BufReader::with_capacity(buf_cap, limited),
         limits.max_event_bytes,
@@ -269,7 +284,10 @@ fn find_start_model_index<R: Read + Seek>(
             let norm_target = target_path.trim_start_matches('/');
             let mut matched: Option<usize> = None;
             for (i, name) in archive.file_names().enumerate() {
-                if name.trim_start_matches('/').eq_ignore_ascii_case(norm_target) {
+                if name
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(norm_target)
+                {
                     matched = Some(i);
                     break;
                 }
@@ -298,9 +316,99 @@ fn is_rels_ns(ns: ResolveResult<'_>) -> bool {
         || matches!(ns, ResolveResult::Bound(Namespace(b)) if b == RELS_NS)
 }
 
-fn is_core_ns(ns: ResolveResult<'_>) -> bool {
+fn is_core_ns(ns: &ResolveResult<'_>) -> bool {
     matches!(ns, ResolveResult::Unbound)
-        || matches!(ns, ResolveResult::Bound(Namespace(b)) if b == CORE_NS)
+        || matches!(ns, ResolveResult::Bound(Namespace(b)) if *b == CORE_NS)
+}
+
+fn is_materials_ns(ns: &ResolveResult<'_>) -> bool {
+    matches!(ns, ResolveResult::Bound(Namespace(b)) if *b == MATERIALS_NS)
+}
+
+/// Parse a 3MF sRGB hex color string `#RRGGBB` or `#RRGGBBAA` into `[r, g, b]`.
+fn parse_srgb_hex(raw: &str) -> Result<[u8; 3], String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if !(bytes.len() == 7 || bytes.len() == 9) || bytes[0] != b'#' {
+        return Err(format!(
+            "Invalid 3MF sRGB color '{s}' (expected #RRGGBB or #RRGGBBAA)"
+        ));
+    }
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+        let h = match hi {
+            b'0'..=b'9' => hi - b'0',
+            b'a'..=b'f' => hi - b'a' + 10,
+            b'A'..=b'F' => hi - b'A' + 10,
+            _ => return None,
+        };
+        let l = match lo {
+            b'0'..=b'9' => lo - b'0',
+            b'a'..=b'f' => lo - b'a' + 10,
+            b'A'..=b'F' => lo - b'A' + 10,
+            _ => return None,
+        };
+        Some((h << 4) | l)
+    };
+    let r = hex_byte(bytes[1], bytes[2])
+        .ok_or_else(|| format!("Invalid hex red channel in 3MF color '{s}'"))?;
+    let g = hex_byte(bytes[3], bytes[4])
+        .ok_or_else(|| format!("Invalid hex green channel in 3MF color '{s}'"))?;
+    let b = hex_byte(bytes[5], bytes[6])
+        .ok_or_else(|| format!("Invalid hex blue channel in 3MF color '{s}'"))?;
+    if bytes.len() == 9 && hex_byte(bytes[7], bytes[8]).is_none() {
+        return Err(format!("Invalid hex alpha channel in 3MF color '{s}'"));
+    }
+    Ok([r, g, b])
+}
+
+/// Resolve an object's embedded uniform part color and optional per-triangle color overrides.
+fn resolve_object_colors(
+    obj: &ObjectDef,
+    color_groups: &HashMap<u32, Vec<[u8; 3]>>,
+) -> (Option<[u8; 3]>, Option<Vec<u32>>) {
+    let obj_color = obj
+        .pid
+        .zip(obj.pindex)
+        .and_then(|(pid, pindex)| color_groups.get(&pid)?.get(pindex as usize).copied());
+
+    if obj.tri_props.is_empty() || color_groups.is_empty() {
+        return (obj_color, None);
+    }
+
+    let mut tri_colors = vec![0u32; obj.triangles.len()];
+    let mut any_tri_color = false;
+    for tp in &obj.tri_props {
+        let Some(pid) = tp.pid.or(obj.pid) else {
+            continue;
+        };
+        let Some(palette) = color_groups.get(&pid) else {
+            continue;
+        };
+        let Some(c1) = palette.get(tp.p1 as usize).copied() else {
+            continue;
+        };
+        let rgb = match (
+            tp.p2.and_then(|i| palette.get(i as usize).copied()),
+            tp.p3.and_then(|i| palette.get(i as usize).copied()),
+        ) {
+            (Some(c2), Some(c3)) if c2 != c1 || c3 != c1 => [
+                ((c1[0] as u16 + c2[0] as u16 + c3[0] as u16 + 1) / 3) as u8,
+                ((c1[1] as u16 + c2[1] as u16 + c3[1] as u16 + 1) / 3) as u8,
+                ((c1[2] as u16 + c2[2] as u16 + c3[2] as u16 + 1) / 3) as u8,
+            ],
+            _ => c1,
+        };
+        if tp.tri_idx < tri_colors.len() {
+            tri_colors[tp.tri_idx] = pack_tri_color(rgb);
+            any_tri_color = true;
+        }
+    }
+
+    if any_tri_color {
+        (obj_color, Some(tri_colors))
+    } else {
+        (obj_color, None)
+    }
 }
 
 fn parse_rels_start_part<R: Read + Seek>(
@@ -312,7 +420,7 @@ fn parse_rels_start_part<R: Read + Seek>(
         .by_index(rels_idx)
         .map_err(|e| format!("Failed opening _rels/.rels: {e}"))?;
     let limited = LimitedReader::new(file, limits.max_rels_bytes, "_rels/.rels");
-    let rels_cap = limits.max_event_bytes.min(4 * 1024).max(512);
+    let rels_cap = limits.max_event_bytes.clamp(512, 4 * 1024);
     let bounded = EventBoundedBufRead::new(
         BufReader::with_capacity(rels_cap, limited),
         limits.max_event_bytes,
@@ -436,16 +544,20 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
     let mut saw_build = false;
 
     let mut objects: HashMap<u32, ObjectDef> = HashMap::new();
+    let mut color_groups: HashMap<u32, Vec<[u8; 3]>> = HashMap::new();
     let mut build_items: Vec<BuildItem> = Vec::new();
     let mut unit_scale: f64 = 1.0;
 
     let mut current_obj_id: Option<u32> = None;
     let mut current_obj: Option<ObjectDef> = None;
+    let mut current_color_group_id: Option<u32> = None;
+    let mut current_color_group: Option<Vec<[u8; 3]>> = None;
 
     let mut raw_vertices_total: usize = 0;
     let mut raw_triangles_total: usize = 0;
     let mut raw_component_refs_total: usize = 0;
     let mut raw_name_bytes_total: usize = 0;
+    let mut raw_colors_total: usize = 0;
 
     loop {
         buf.clear();
@@ -480,12 +592,16 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                     &mut unit_scale,
                     &mut current_obj_id,
                     &mut current_obj,
+                    &mut current_color_group_id,
+                    &mut current_color_group,
                     &mut objects,
+                    &mut color_groups,
                     &mut build_items,
                     &mut raw_vertices_total,
                     &mut raw_triangles_total,
                     &mut raw_component_refs_total,
                     &mut raw_name_bytes_total,
+                    &mut raw_colors_total,
                     limits,
                 )?;
                 stack.push(node);
@@ -503,12 +619,16 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                     &mut unit_scale,
                     &mut current_obj_id,
                     &mut current_obj,
+                    &mut current_color_group_id,
+                    &mut current_color_group,
                     &mut objects,
+                    &mut color_groups,
                     &mut build_items,
                     &mut raw_vertices_total,
                     &mut raw_triangles_total,
                     &mut raw_component_refs_total,
                     &mut raw_name_bytes_total,
+                    &mut raw_colors_total,
                     limits,
                 )?;
             }
@@ -519,10 +639,20 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                 match popped {
                     XmlNode::Object => {
                         if let (Some(id), Some(obj)) = (current_obj_id.take(), current_obj.take()) {
-                            if objects.contains_key(&id) {
-                                return Err(format!("Duplicate 3MF object id '{id}'"));
+                            if objects.contains_key(&id) || color_groups.contains_key(&id) {
+                                return Err(format!("Duplicate 3MF resource id '{id}'"));
                             }
                             objects.insert(id, obj);
+                        }
+                    }
+                    XmlNode::BaseMaterials | XmlNode::ColorGroup => {
+                        if let (Some(id), Some(group)) =
+                            (current_color_group_id.take(), current_color_group.take())
+                        {
+                            if objects.contains_key(&id) || color_groups.contains_key(&id) {
+                                return Err(format!("Duplicate 3MF resource id '{id}'"));
+                            }
+                            color_groups.insert(id, group);
                         }
                     }
                     XmlNode::Model => {
@@ -652,9 +782,15 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
                         }
                     }
                 }
+                let (obj_color, tri_colors) = resolve_object_colors(&obj, &color_groups);
                 maybe_shrink_vec(&mut obj.vertices);
                 maybe_shrink_vec(&mut obj.triangles);
-                return Scene::from_owned_mesh(obj.vertices, obj.triangles, 0, obj.name);
+                let mut scene = Scene::from_owned_mesh(obj.vertices, obj.triangles, 0, obj.name)?;
+                scene.parts[0].color = obj_color;
+                if let Some(tc) = tri_colors {
+                    scene.tri_colors = tc;
+                }
+                return Ok(scene);
             }
         }
     }
@@ -683,6 +819,7 @@ fn parse_model_xml_stream<R: std::io::BufRead>(
         emit_object(
             item.object_id,
             &objects,
+            &color_groups,
             &visit_state,
             &item_tf,
             has_unit_scale,
@@ -724,12 +861,16 @@ fn handle_open_element(
     unit_scale: &mut f64,
     current_obj_id: &mut Option<u32>,
     current_obj: &mut Option<ObjectDef>,
+    current_color_group_id: &mut Option<u32>,
+    current_color_group: &mut Option<Vec<[u8; 3]>>,
     objects: &mut HashMap<u32, ObjectDef>,
+    color_groups: &mut HashMap<u32, Vec<[u8; 3]>>,
     build_items: &mut Vec<BuildItem>,
     raw_vertices_total: &mut usize,
     raw_triangles_total: &mut usize,
     raw_component_refs_total: &mut usize,
     raw_name_bytes_total: &mut usize,
+    raw_colors_total: &mut usize,
     limits: ParseLimits,
 ) -> Result<XmlNode, String> {
     let parent = stack.last().copied();
@@ -737,8 +878,80 @@ fn handle_open_element(
     if parent == Some(XmlNode::Ignored) {
         return Ok(XmlNode::Ignored);
     }
+
+    // Handle 3MF Materials Extension elements (`<m:colorgroup>`, `<m:color>`).
+    if is_materials_ns(&ns) {
+        return match e.local_name().as_ref() {
+            b"colorgroup" => {
+                if parent != Some(XmlNode::Resources) {
+                    return Ok(XmlNode::Ignored);
+                }
+                if color_groups.len() >= limits.max_objects {
+                    return Err(format!(
+                        "3MF exceeds maximum material/color group count ({})",
+                        limits.max_objects
+                    ));
+                }
+                let mut id: Option<u32> = None;
+                for attr_res in e.attributes() {
+                    let attr = attr_res
+                        .map_err(|err| format!("Malformed attribute on <colorgroup>: {err}"))?;
+                    if attr.key.prefix().is_some() {
+                        continue;
+                    }
+                    if attr.key.local_name().as_ref() == b"id" {
+                        let val = attr
+                            .unescape_value()
+                            .map_err(|err| format!("Invalid XML escape on <colorgroup>: {err}"))?;
+                        id = Some(parse_positive_id(&val, "<colorgroup> id")?);
+                    }
+                }
+                let gid = id.ok_or_else(|| "<colorgroup> missing id attribute".to_string())?;
+                if objects.contains_key(&gid) || color_groups.contains_key(&gid) {
+                    return Err(format!("Duplicate 3MF resource id '{gid}'"));
+                }
+                if is_empty {
+                    color_groups.insert(gid, Vec::new());
+                } else {
+                    *current_color_group_id = Some(gid);
+                    *current_color_group = Some(Vec::new());
+                }
+                Ok(XmlNode::ColorGroup)
+            }
+            b"color" => {
+                if parent != Some(XmlNode::ColorGroup) {
+                    return Ok(XmlNode::Ignored);
+                }
+                *raw_colors_total = raw_colors_total.saturating_add(1);
+                if *raw_colors_total > limits.max_raw_vertices {
+                    return Err("3MF exceeds maximum color entry limit".to_string());
+                }
+                let mut rgb: Option<[u8; 3]> = None;
+                for attr_res in e.attributes() {
+                    let attr =
+                        attr_res.map_err(|err| format!("Malformed attribute on <color>: {err}"))?;
+                    if attr.key.prefix().is_some() {
+                        continue;
+                    }
+                    if attr.key.local_name().as_ref() == b"color" {
+                        let val = attr
+                            .unescape_value()
+                            .map_err(|err| format!("Invalid XML escape on <color>: {err}"))?;
+                        rgb = Some(parse_srgb_hex(&val)?);
+                    }
+                }
+                let rgb = rgb.ok_or_else(|| "<color> missing color attribute".to_string())?;
+                if let Some(group) = current_color_group.as_mut() {
+                    group.push(rgb);
+                }
+                Ok(XmlNode::Ignored)
+            }
+            _ => Ok(XmlNode::Ignored),
+        };
+    }
+
     // Foreign-namespace elements are ignored (except root must be core <model>).
-    if !is_core_ns(ns) {
+    if !is_core_ns(&ns) {
         if parent.is_none() {
             return Err("3MF root element is not in the 3MF Core namespace".to_string());
         }
@@ -755,15 +968,22 @@ fn handle_open_element(
             }
             *saw_model_root = true;
             let mut saw_unit = false;
+            let mut materials_prefixes: Vec<String> = Vec::new();
+            let mut required_exts: Option<String> = None;
             for attr_res in e.attributes() {
                 let attr =
                     attr_res.map_err(|err| format!("Malformed attribute on <model>: {err}"))?;
-                if attr.key.prefix().is_some() {
-                    continue;
-                }
                 let val = attr
                     .unescape_value()
                     .map_err(|err| format!("Invalid XML escape on <model>: {err}"))?;
+                if let Some(prefix) = attr.key.prefix() {
+                    if prefix.as_ref() == b"xmlns" && val.as_bytes() == MATERIALS_NS {
+                        if let Ok(local) = std::str::from_utf8(attr.key.local_name().as_ref()) {
+                            materials_prefixes.push(local.to_string());
+                        }
+                    }
+                    continue;
+                }
                 match attr.key.local_name().as_ref() {
                     b"unit" => {
                         if saw_unit {
@@ -773,14 +993,18 @@ fn handle_open_element(
                         *unit_scale = unit_to_mm_scale(&val)?;
                     }
                     b"requiredextensions" => {
-                        let req = val.trim();
-                        if !req.is_empty() {
-                            return Err(format!(
-                                "Unsupported 3MF requiredextensions '{req}' (only core 3MF is supported)"
-                            ));
-                        }
+                        required_exts = Some(val.into_owned());
                     }
                     _ => {}
+                }
+            }
+            if let Some(req_raw) = required_exts {
+                for tok in req_raw.split_ascii_whitespace() {
+                    if !materials_prefixes.iter().any(|p| p == tok) {
+                        return Err(format!(
+                            "Unsupported 3MF requiredextensions '{tok}' (supported: core + materials)"
+                        ));
+                    }
                 }
             }
             Ok(XmlNode::Model)
@@ -795,6 +1019,70 @@ fn handle_open_element(
             *saw_resources = true;
             Ok(XmlNode::Resources)
         }
+        b"basematerials" => {
+            if parent != Some(XmlNode::Resources) {
+                return Ok(XmlNode::Ignored);
+            }
+            if color_groups.len() >= limits.max_objects {
+                return Err(format!(
+                    "3MF exceeds maximum material/color group count ({})",
+                    limits.max_objects
+                ));
+            }
+            let mut id: Option<u32> = None;
+            for attr_res in e.attributes() {
+                let attr = attr_res
+                    .map_err(|err| format!("Malformed attribute on <basematerials>: {err}"))?;
+                if attr.key.prefix().is_some() {
+                    continue;
+                }
+                if attr.key.local_name().as_ref() == b"id" {
+                    let val = attr
+                        .unescape_value()
+                        .map_err(|err| format!("Invalid XML escape on <basematerials>: {err}"))?;
+                    id = Some(parse_positive_id(&val, "<basematerials> id")?);
+                }
+            }
+            let gid = id.ok_or_else(|| "<basematerials> missing id attribute".to_string())?;
+            if objects.contains_key(&gid) || color_groups.contains_key(&gid) {
+                return Err(format!("Duplicate 3MF resource id '{gid}'"));
+            }
+            if is_empty {
+                color_groups.insert(gid, Vec::new());
+            } else {
+                *current_color_group_id = Some(gid);
+                *current_color_group = Some(Vec::new());
+            }
+            Ok(XmlNode::BaseMaterials)
+        }
+        b"base" => {
+            if parent != Some(XmlNode::BaseMaterials) {
+                return Ok(XmlNode::Ignored);
+            }
+            *raw_colors_total = raw_colors_total.saturating_add(1);
+            if *raw_colors_total > limits.max_raw_vertices {
+                return Err("3MF exceeds maximum base material entry limit".to_string());
+            }
+            let mut rgb: Option<[u8; 3]> = None;
+            for attr_res in e.attributes() {
+                let attr =
+                    attr_res.map_err(|err| format!("Malformed attribute on <base>: {err}"))?;
+                if attr.key.prefix().is_some() {
+                    continue;
+                }
+                if attr.key.local_name().as_ref() == b"displaycolor" {
+                    let val = attr
+                        .unescape_value()
+                        .map_err(|err| format!("Invalid XML escape on <base>: {err}"))?;
+                    rgb = Some(parse_srgb_hex(&val)?);
+                }
+            }
+            let rgb = rgb.ok_or_else(|| "<base> missing displaycolor attribute".to_string())?;
+            if let Some(group) = current_color_group.as_mut() {
+                group.push(rgb);
+            }
+            Ok(XmlNode::Ignored)
+        }
         b"object" => {
             if parent != Some(XmlNode::Resources) {
                 return Err("<object> is only valid directly inside <resources>".to_string());
@@ -807,6 +1095,8 @@ fn handle_open_element(
             }
             let mut id: Option<u32> = None;
             let mut name: Option<String> = None;
+            let mut pid: Option<u32> = None;
+            let mut pindex: Option<u32> = None;
             for attr_res in e.attributes() {
                 let attr =
                     attr_res.map_err(|err| format!("Malformed attribute on <object>: {err}"))?;
@@ -845,15 +1135,26 @@ fn handle_open_element(
                         }
                         name = Some(s);
                     }
+                    b"pid" => {
+                        pid = Some(parse_positive_id(&val, "<object> pid")?);
+                    }
+                    b"pindex" => {
+                        pindex =
+                            Some(parse_u32_trimmed(&val).ok_or_else(|| {
+                                format!("Invalid <object> pindex '{}'", val.trim())
+                            })?);
+                    }
                     _ => {}
                 }
             }
             let obj_id = id.ok_or_else(|| "<object> missing id attribute".to_string())?;
-            if objects.contains_key(&obj_id) {
-                return Err(format!("Duplicate 3MF object id '{obj_id}'"));
+            if objects.contains_key(&obj_id) || color_groups.contains_key(&obj_id) {
+                return Err(format!("Duplicate 3MF resource id '{obj_id}'"));
             }
             let def = ObjectDef {
                 name,
+                pid,
+                pindex,
                 ..ObjectDef::default()
             };
             if is_empty {
@@ -971,8 +1272,11 @@ fn handle_open_element(
             }
             if let Some(obj) = current_obj.as_mut() {
                 let t_idx = obj.triangles.len();
-                let tri = parse_triangle_attrs(e, current_obj_id.unwrap_or(0), t_idx)?;
+                let (tri, prop_ref) = parse_triangle_attrs(e, current_obj_id.unwrap_or(0), t_idx)?;
                 obj.triangles.push(tri);
+                if let Some(pr) = prop_ref {
+                    obj.tri_props.push(pr);
+                }
             }
             Ok(XmlNode::Ignored)
         }
@@ -1144,6 +1448,7 @@ fn validate_object_graph(
 fn emit_object(
     id: u32,
     objects: &HashMap<u32, ObjectDef>,
+    color_groups: &HashMap<u32, Vec<[u8; 3]>>,
     visit_state: &HashMap<u32, VisitState>,
     transform: &Affine3MF,
     has_unit_scale: bool,
@@ -1182,12 +1487,15 @@ fn emit_object(
                 "Combined transform for 3MF object '{id}' overflowed f64"
             ));
         }
-        scene.push_transformed_part(
+        let (obj_color, tri_colors) = resolve_object_colors(obj, color_groups);
+        scene.push_transformed_part_colored(
             &obj.vertices,
             &obj.triangles,
             &final_tf,
             part_idx,
             obj.name.clone(),
+            obj_color,
+            tri_colors.as_deref(),
         )?;
     }
 
@@ -1201,6 +1509,7 @@ fn emit_object(
         emit_object(
             child_id,
             objects,
+            color_groups,
             visit_state,
             &combined,
             has_unit_scale,
@@ -1265,9 +1574,8 @@ fn is_closed_oriented_model(vertices: &[[f32; 3]], tris: &[[u32; 3]], v_base: u3
         let cx = p2[0] as f64 - orig[0] as f64;
         let cy = p2[1] as f64 - orig[1] as f64;
         let cz = p2[2] as f64 - orig[2] as f64;
-        signed_vol6 += ax * (by * cz - bz * cy)
-            + ay * (bz * cx - bx * cz)
-            + az * (bx * cy - by * cx);
+        signed_vol6 +=
+            ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
     }
 
     if !signed_vol6.is_finite() || signed_vol6 <= 0.0 {
@@ -1446,9 +1754,49 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
     )
     .map_err(|e| format!("3MF write error: {e}"))?;
 
+    // Collect optional embedded colors into a deduplicated `<basematerials id="1">` table.
+    let mut color_palette: Vec<[u8; 3]> = Vec::new();
+    let mut color_to_idx: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut intern_color = |rgb: [u8; 3]| -> usize {
+        if let Some(&idx) = color_to_idx.get(&rgb) {
+            return idx;
+        }
+        let idx = color_palette.len();
+        color_palette.push(rgb);
+        color_to_idx.insert(rgb, idx);
+        idx
+    };
+    if scene.has_embedded_colors() {
+        for part in &scene.parts {
+            if let Some(rgb) = part.color {
+                intern_color(rgb);
+            }
+        }
+        for &packed in &scene.tri_colors {
+            if let Some(rgb) = unpack_tri_color(packed) {
+                intern_color(rgb);
+            }
+        }
+    }
+    let has_base_materials = !color_palette.is_empty();
+    let id_offset = if has_base_materials { 2usize } else { 1usize };
+
+    if has_base_materials {
+        writeln!(w, r#"    <basematerials id="1">"#)
+            .map_err(|e| format!("3MF write error: {e}"))?;
+        for (ci, &[r, g, b]) in color_palette.iter().enumerate() {
+            writeln!(
+                w,
+                "      <base name=\"color_{ci}\" displaycolor=\"#{r:02X}{g:02X}{b:02X}\"/>"
+            )
+            .map_err(|e| format!("3MF write error: {e}"))?;
+        }
+        writeln!(w, "    </basematerials>").map_err(|e| format!("3MF write error: {e}"))?;
+    }
+
     let mut obj_ids = Vec::with_capacity(scene.parts.len());
     for (idx, part) in scene.parts.iter().enumerate() {
-        let obj_id = idx + 1;
+        let obj_id = idx + id_offset;
         obj_ids.push(obj_id);
 
         let tri_slice = &scene.indices[part.tri_start..part.tri_end];
@@ -1456,16 +1804,18 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
         let v_base = part.vert_start as u32;
         let obj_type = part_types[idx];
 
-        if let Some(ref escaped) = escaped_names[idx] {
-            writeln!(
-                w,
-                r#"    <object id="{obj_id}" type="{obj_type}" name="{escaped}">"#
-            )
+        write!(w, r#"    <object id="{obj_id}" type="{obj_type}""#)
             .map_err(|e| format!("3MF write error: {e}"))?;
-        } else {
-            writeln!(w, r#"    <object id="{obj_id}" type="{obj_type}">"#)
-                .map_err(|e| format!("3MF write error: {e}"))?;
+        if let Some(ref escaped) = escaped_names[idx] {
+            write!(w, r#" name="{escaped}""#).map_err(|e| format!("3MF write error: {e}"))?;
         }
+        if let Some(rgb) = part.color {
+            if let Some(&pindex) = color_to_idx.get(&rgb) {
+                write!(w, r#" pid="1" pindex="{pindex}""#)
+                    .map_err(|e| format!("3MF write error: {e}"))?;
+            }
+        }
+        writeln!(w, ">").map_err(|e| format!("3MF write error: {e}"))?;
 
         writeln!(w, "      <mesh>\n        <vertices>")
             .map_err(|e| format!("3MF write error: {e}"))?;
@@ -1475,7 +1825,8 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
         }
         writeln!(w, "        </vertices>\n        <triangles>")
             .map_err(|e| format!("3MF write error: {e}"))?;
-        for &[i0, i1, i2] in tri_slice {
+        let has_tri_colors = !scene.tri_colors.is_empty();
+        for (local_ti, &[i0, i1, i2]) in tri_slice.iter().enumerate() {
             let a = i0
                 .checked_sub(v_base)
                 .ok_or_else(|| format!("Part {idx} triangle index below vert_start"))?;
@@ -1485,22 +1836,39 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
             let c = i2
                 .checked_sub(v_base)
                 .ok_or_else(|| format!("Part {idx} triangle index below vert_start"))?;
-            writeln!(w, r#"          <triangle v1="{a}" v2="{b}" v3="{c}"/>"#)
+            let tri_c_idx = if has_tri_colors {
+                unpack_tri_color(scene.tri_colors[part.tri_start + local_ti])
+                    .and_then(|rgb| color_to_idx.get(&rgb).copied())
+            } else {
+                None
+            };
+            if let Some(p1) = tri_c_idx {
+                writeln!(
+                    w,
+                    r#"          <triangle v1="{a}" v2="{b}" v3="{c}" pid="1" p1="{p1}"/>"#
+                )
                 .map_err(|e| format!("3MF write error: {e}"))?;
+            } else {
+                writeln!(w, r#"          <triangle v1="{a}" v2="{b}" v3="{c}"/>"#)
+                    .map_err(|e| format!("3MF write error: {e}"))?;
+            }
         }
         writeln!(w, "        </triangles>\n      </mesh>\n    </object>")
             .map_err(|e| format!("3MF write error: {e}"))?;
     }
 
     if obj_ids.len() > 1 {
-        let assembly_id = obj_ids.len() + 1;
+        let assembly_id = obj_ids.len() + id_offset;
         let assembly_type = if part_types.iter().all(|&t| t == "model") {
             "model"
         } else {
             "other"
         };
-        writeln!(w, r#"    <object id="{assembly_id}" type="{assembly_type}">"#)
-            .map_err(|e| format!("3MF write error: {e}"))?;
+        writeln!(
+            w,
+            r#"    <object id="{assembly_id}" type="{assembly_type}">"#
+        )
+        .map_err(|e| format!("3MF write error: {e}"))?;
         writeln!(w, "      <components>").map_err(|e| format!("3MF write error: {e}"))?;
         for obj_id in &obj_ids {
             writeln!(w, r#"        <component objectid="{obj_id}"/>"#)
@@ -1508,8 +1876,7 @@ pub fn export_3mf_writer<W: Write + Seek>(scene: &Scene, writer: W) -> Result<()
         }
         writeln!(w, "      </components>\n    </object>")
             .map_err(|e| format!("3MF write error: {e}"))?;
-        writeln!(w, "  </resources>\n  <build>")
-            .map_err(|e| format!("3MF write error: {e}"))?;
+        writeln!(w, "  </resources>\n  <build>").map_err(|e| format!("3MF write error: {e}"))?;
         writeln!(w, r#"    <item objectid="{assembly_id}"/>"#)
             .map_err(|e| format!("3MF write error: {e}"))?;
     } else {
@@ -1568,8 +1935,12 @@ pub fn export_3mf_file(scene: &Scene, path: &Path, verify: bool) -> Result<(), S
             scene.triangle_count()
         ));
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating output directory: {e}"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating output directory: {e}"))?;
 
     let stem = path
         .file_name()
@@ -1664,9 +2035,8 @@ fn parse_attr_f32(
     let raw = attr.value.as_ref();
     if !raw.contains(&b'&') {
         let trimmed = trim_ascii_bytes(raw);
-        return fast_float2::parse(trimmed).map_err(|_| {
-            format!("Invalid {field}='{}'", String::from_utf8_lossy(trimmed))
-        });
+        return fast_float2::parse(trimmed)
+            .map_err(|_| format!("Invalid {field}='{}'", String::from_utf8_lossy(trimmed)));
     }
     let val = attr
         .unescape_value()
@@ -1709,11 +2079,7 @@ fn parse_positive_id(s: &str, ctx: &str) -> Result<u32, String> {
     Ok(val)
 }
 
-fn parse_vertex_attrs(
-    e: &BytesStart<'_>,
-    obj_id: u32,
-    v_idx: usize,
-) -> Result<[f32; 3], String> {
+fn parse_vertex_attrs(e: &BytesStart<'_>, obj_id: u32, v_idx: usize) -> Result<[f32; 3], String> {
     let (mut x, mut y, mut z) = (None, None, None);
     for attr_res in e.attributes() {
         let attr = attr_res.map_err(|err| {
@@ -1730,9 +2096,8 @@ fn parse_vertex_attrs(
                         "Duplicate x attribute on vertex {v_idx} of object '{obj_id}'"
                     ));
                 }
-                let parsed = parse_attr_f32(&attr, "x").map_err(|e| {
-                    format!("{e} on vertex {v_idx} of object '{obj_id}'")
-                })?;
+                let parsed = parse_attr_f32(&attr, "x")
+                    .map_err(|e| format!("{e} on vertex {v_idx} of object '{obj_id}'"))?;
                 x = Some(parsed);
             }
             b"y" => {
@@ -1741,9 +2106,8 @@ fn parse_vertex_attrs(
                         "Duplicate y attribute on vertex {v_idx} of object '{obj_id}'"
                     ));
                 }
-                let parsed = parse_attr_f32(&attr, "y").map_err(|e| {
-                    format!("{e} on vertex {v_idx} of object '{obj_id}'")
-                })?;
+                let parsed = parse_attr_f32(&attr, "y")
+                    .map_err(|e| format!("{e} on vertex {v_idx} of object '{obj_id}'"))?;
                 y = Some(parsed);
             }
             b"z" => {
@@ -1752,9 +2116,8 @@ fn parse_vertex_attrs(
                         "Duplicate z attribute on vertex {v_idx} of object '{obj_id}'"
                     ));
                 }
-                let parsed = parse_attr_f32(&attr, "z").map_err(|e| {
-                    format!("{e} on vertex {v_idx} of object '{obj_id}'")
-                })?;
+                let parsed = parse_attr_f32(&attr, "z")
+                    .map_err(|e| format!("{e} on vertex {v_idx} of object '{obj_id}'"))?;
                 z = Some(parsed);
             }
             _ => {}
@@ -1777,13 +2140,14 @@ fn parse_triangle_attrs(
     e: &BytesStart<'_>,
     obj_id: u32,
     t_idx: usize,
-) -> Result<[u32; 3], String> {
+) -> Result<([u32; 3], Option<TriPropRef>), String> {
     let (mut v1, mut v2, mut v3) = (None, None, None);
+    let (mut pid, mut p1, mut p2, mut p3) = (None, None, None, None);
     for attr_res in e.attributes() {
         let attr = attr_res.map_err(|err| {
             format!("Malformed attribute on triangle {t_idx} of object '{obj_id}': {err}")
         })?;
-        // 3MF Core triangle vertex indices are unprefixed attributes; ignore vendor-prefixed attrs (`v:v1`).
+        // 3MF Core triangle attributes are unprefixed; ignore vendor-prefixed attrs (`v:v1`).
         if attr.key.prefix().is_some() {
             continue;
         }
@@ -1794,9 +2158,10 @@ fn parse_triangle_attrs(
                         "Duplicate v1 attribute on triangle {t_idx} of object '{obj_id}'"
                     ));
                 }
-                v1 = Some(parse_attr_u32(&attr, "v1").map_err(|e| {
-                    format!("{e} on triangle {t_idx} of object '{obj_id}'")
-                })?);
+                v1 = Some(
+                    parse_attr_u32(&attr, "v1")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
             }
             b"v2" => {
                 if v2.is_some() {
@@ -1804,9 +2169,10 @@ fn parse_triangle_attrs(
                         "Duplicate v2 attribute on triangle {t_idx} of object '{obj_id}'"
                     ));
                 }
-                v2 = Some(parse_attr_u32(&attr, "v2").map_err(|e| {
-                    format!("{e} on triangle {t_idx} of object '{obj_id}'")
-                })?);
+                v2 = Some(
+                    parse_attr_u32(&attr, "v2")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
             }
             b"v3" => {
                 if v3.is_some() {
@@ -1814,9 +2180,35 @@ fn parse_triangle_attrs(
                         "Duplicate v3 attribute on triangle {t_idx} of object '{obj_id}'"
                     ));
                 }
-                v3 = Some(parse_attr_u32(&attr, "v3").map_err(|e| {
-                    format!("{e} on triangle {t_idx} of object '{obj_id}'")
-                })?);
+                v3 = Some(
+                    parse_attr_u32(&attr, "v3")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
+            }
+            b"pid" => {
+                let v = parse_attr_u32(&attr, "pid")
+                    .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?;
+                if v > 0 && v <= i32::MAX as u32 {
+                    pid = Some(v);
+                }
+            }
+            b"p1" => {
+                p1 = Some(
+                    parse_attr_u32(&attr, "p1")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
+            }
+            b"p2" => {
+                p2 = Some(
+                    parse_attr_u32(&attr, "p2")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
+            }
+            b"p3" => {
+                p3 = Some(
+                    parse_attr_u32(&attr, "p3")
+                        .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?,
+                );
             }
             _ => {}
         }
@@ -1826,7 +2218,14 @@ fn parse_triangle_attrs(
             "Triangle {t_idx} of object '{obj_id}' is missing required v1/v2/v3 attribute"
         ));
     };
-    Ok([a, b, c])
+    let prop_ref = p1.map(|p1_val| TriPropRef {
+        tri_idx: t_idx,
+        pid,
+        p1: p1_val,
+        p2,
+        p3,
+    });
+    Ok(([a, b, c], prop_ref))
 }
 
 fn parse_ref_attrs(e: &BytesStart<'_>, tag: &str) -> Result<(u32, Affine3MF), String> {
@@ -1869,7 +2268,6 @@ fn parse_ref_attrs(e: &BytesStart<'_>, tag: &str) -> Result<(u32, Affine3MF), St
             _ => {}
         }
     }
-    let id =
-        object_id.ok_or_else(|| format!("<{tag}> is missing required objectid attribute"))?;
+    let id = object_id.ok_or_else(|| format!("<{tag}> is missing required objectid attribute"))?;
     Ok((id, transform))
 }

@@ -286,6 +286,32 @@ bp   = mr.render_blueprint("model.3mf", panel_width=512, panel_height=512)
 | `backend` | `"raster"` | Принудительно фиксированная сетка `26.6` + Visibility Buffer + SIMD RGSS-4 + Meshlets + Early-Z |
 | `backend` | `"bvh4"` | Принудительно pure-Rust 4-wide SIMD BVH ray-caster (выгоден при многократных рендерах сцен ≥ 3–5M tris) |
 
+### Встроенные цвета `.3mf`, кастомный свет (`Light`) и сечения (`ClipPlane`)
+
+1. **Встроенные цвета `.3mf` (`<basematerials>` и `<m:colorgroup>`)** читаются автоматически (в том числе пообъектные `pid`/`pindex` и потреугольные `pid`/`p1`/`p2`/`p3`) и сохраняются при экспорте `to_3mf_bytes` / `save_3mf`. При `color_by_part=False` и `base_color=None` рендерер использует цвета из файла; наличие цветов можно проверить через `scene.has_embedded_colors` и `scene.part_colors`. Также цвет можно задавать прямо в словарях `Part`: `{"id": "housing", "vertices": v, "triangles": t, "color": (72, 130, 196)}`.
+2. **Кастомное освещение (`Light`)** работает одинаково в `raster` и `bvh4`:
+   ```python
+   from modelator_render import Light
+
+   # Готовые пресеты: "cad", "top", "front", "dramatic", "flat"
+   png = scene.render_camera(cam, light="dramatic")
+
+   # Собственный свет (в координатах камеры или в мировых Z-up при world_space=True)
+   rig = Light.custom(key_dir=(1.0, -1.5, 2.0), world_space=True, specular=0.25, rim=0.08)
+   shots = scene.render_cameras(cams, light=rig)
+   ```
+3. **3D-сечение плоскостью (`ClipPlane`)** позволяет разрезать модель и увидеть внутренние стенки и полости (внутренние обратные грани автоматически подсвечиваются приглушённым оттенком или заданным `section_tint`):
+   ```python
+   from modelator_render import ClipPlane
+
+   # Разрез по оси Y=0 (оставляет Y >= 0; flip=True оставляет Y <= 0)
+   cut = ClipPlane.axis("y", offset=0.0, section_tint=(210, 120, 105))
+   sheet = scene.render_blueprint(panel_width=512, panel_height=512, clip_plane=cut)
+
+   # Произвольная плоскость через точку и нормаль
+   diag_cut = ClipPlane.from_point_normal(point=(0, 0, 50), normal=(1, 1, 0))
+   ```
+
 ---
 
 ## 6. Проверка Z-fighting и авто-зум на дефект

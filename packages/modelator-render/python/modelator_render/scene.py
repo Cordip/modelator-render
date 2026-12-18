@@ -6,13 +6,20 @@ import os
 import sys
 import tempfile
 from array import array
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from modelator_render._native import NativeScene
 from modelator_render.camera import BLUEPRINT_VIEWS, Camera
+from modelator_render.options import (
+    RGB,
+    ClipPlane,
+    LightInput,
+    resolve_clip_plane,
+    resolve_light,
+)
 
-RGB = tuple[int, int, int]
 MeshTuple = tuple[Any, Any]
 PartInput = MeshTuple | Mapping[str, Any]
 
@@ -48,16 +55,15 @@ def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
             )
         if not obj.c_contiguous:
             raise ValueError(f"{label} memoryview must be C-contiguous")
+        shape = obj.shape
+        if shape is None:
+            raise ValueError(f"{label} memoryview has no shape")
         if obj.ndim == 1:
-            if obj.shape[0] % 3 != 0:
-                raise ValueError(
-                    f"1D {label} buffer length must be a multiple of 3, got {obj.shape[0]}"
-                )
+            if shape[0] % 3 != 0:
+                raise ValueError(f"1D {label} buffer length must be a multiple of 3, got {shape[0]}")
         elif obj.ndim == 2:
-            if obj.shape[1] != 3:
-                raise ValueError(
-                    f"2D {label} buffer must have shape (N, 3), got {obj.shape}"
-                )
+            if shape[1] != 3:
+                raise ValueError(f"2D {label} buffer must have shape (N, 3), got {shape}")
         else:
             raise ValueError(f"{label} buffer must be 1D or 2D, got {obj.ndim}D")
         return True
@@ -76,19 +82,15 @@ def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
             )
         if not bool(getattr(flags, "c_contiguous", False)):
             raise ValueError(f"{label} ndarray must be C-contiguous")
-        shape = getattr(obj, "shape", ())
-        if len(shape) == 1:
-            if shape[0] % 3 != 0:
-                raise ValueError(
-                    f"1D {label} ndarray length must be a multiple of 3, got {shape[0]}"
-                )
-        elif len(shape) == 2:
-            if shape[1] != 3:
-                raise ValueError(
-                    f"2D {label} ndarray must have shape (N, 3), got {shape}"
-                )
+        arr_shape: tuple[int, ...] = tuple(getattr(obj, "shape", ()))
+        if len(arr_shape) == 1:
+            if arr_shape[0] % 3 != 0:
+                raise ValueError(f"1D {label} ndarray length must be a multiple of 3, got {arr_shape[0]}")
+        elif len(arr_shape) == 2:
+            if arr_shape[1] != 3:
+                raise ValueError(f"2D {label} ndarray must have shape (N, 3), got {arr_shape}")
         else:
-            raise ValueError(f"{label} ndarray must be 1D or 2D, got {len(shape)}D")
+            raise ValueError(f"{label} ndarray must be 1D or 2D, got {len(arr_shape)}D")
         return True
 
     return False
@@ -138,17 +140,24 @@ def _atomic_write_bytes(path: Path, data: bytes) -> Path:
     return path
 
 
-def _unpack_part(part: PartInput) -> tuple[Any, Any, str | None]:
+def _unpack_part(part: PartInput) -> tuple[Any, Any, str | None, RGB | None]:
     if isinstance(part, Mapping):
         part_id = part.get("id")
         name = str(part_id) if part_id is not None else None
+        raw_color = part.get("color")
+        color: RGB | None = None
+        if raw_color is not None:
+            vals = tuple(int(c) for c in raw_color)
+            if len(vals) != 3 or any(c < 0 or c > 255 for c in vals):
+                raise ValueError(f"Part color must be 3 ints in 0..255, got {raw_color!r}")
+            color = (vals[0], vals[1], vals[2])
         if "mesh" in part and isinstance(part["mesh"], Mapping):
             mesh = part["mesh"]
-            return mesh["vertices"], mesh["triangles"], name
-        return part["vertices"], part["triangles"], name
+            return mesh["vertices"], mesh["triangles"], name, color
+        return part["vertices"], part["triangles"], name, color
     if len(part) != 2:
         raise ValueError("Part tuple must be (vertices, triangles)")
-    return part[0], part[1], None
+    return part[0], part[1], None, None
 
 
 class Scene:
@@ -181,14 +190,8 @@ class Scene:
         v_is_buf = _validate_native_buffer(vertices, "f", "vertices")
         t_is_buf = _validate_native_buffer(triangles, "I", "triangles")
         if v_is_buf and t_is_buf:
-            return cls(
-                NativeScene.from_buffers(
-                    vertices, triangles, part_index=int(part_index), name=name
-                )
-            )
-        return cls(
-            NativeScene.from_mesh(vertices, triangles, part_index=int(part_index), name=name)
-        )
+            return cls(NativeScene.from_buffers(vertices, triangles, part_index=int(part_index), name=name))
+        return cls(NativeScene.from_mesh(vertices, triangles, part_index=int(part_index), name=name))
 
     @classmethod
     def from_buffers(
@@ -204,11 +207,7 @@ class Scene:
             raise ValueError("vertices_f32 must be a C-contiguous native-endian float32 buffer")
         if not _validate_native_buffer(indices_u32, "I", "triangles"):
             raise ValueError("indices_u32 must be a C-contiguous native-endian uint32 buffer")
-        return cls(
-            NativeScene.from_buffers(
-                vertices_f32, indices_u32, part_index=int(part_index), name=name
-            )
-        )
+        return cls(NativeScene.from_buffers(vertices_f32, indices_u32, part_index=int(part_index), name=name))
 
     @classmethod
     def from_parts(cls, parts: Sequence[PartInput]) -> Scene:
@@ -217,11 +216,14 @@ class Scene:
             raise ValueError("parts cannot be empty")
         unpacked: list[tuple[Any, Any]] = []
         names: list[str | None] = []
+        colors: list[RGB | None] = []
         for p in parts:
-            v, t, name = _unpack_part(p)
+            v, t, name, color = _unpack_part(p)
             unpacked.append((v, t))
             names.append(name)
-        return cls(NativeScene.from_parts(unpacked, names=names))
+            colors.append(color)
+        any_colors = any(c is not None for c in colors)
+        return cls(NativeScene.from_parts(unpacked, names=names, colors=colors if any_colors else None))
 
     @classmethod
     def from_3mf(cls, path: str | Path) -> Scene:
@@ -266,6 +268,16 @@ class Scene:
     def part_names(self) -> list[str | None]:
         """Optional part IDs/names preserved from ``Part`` dicts or 3MF ``<object name=...>``."""
         return self._native.part_names
+
+    @property
+    def part_colors(self) -> list[RGB | None]:
+        """Optional uniform RGB colors per part (from 3MF ``<basematerials>`` / ``<m:colorgroup>`` or ``Part['color']``)."""
+        return self._native.part_colors
+
+    @property
+    def has_embedded_colors(self) -> bool:
+        """True if any part or triangle carries embedded material/color-group colors."""
+        return self._native.has_embedded_colors
 
     @property
     def memory_bytes(self) -> int:
@@ -318,6 +330,8 @@ class Scene:
         background: RGB | None = None,
         base_color: RGB | None = None,
         backend: str = "auto",
+        light: LightInput = None,
+        clip_plane: ClipPlane | None = None,
     ) -> dict[str, bytes]:
         """Render orthographic views (default: ``front``, ``right``, ``top``) in one shared scale.
 
@@ -339,6 +353,8 @@ class Scene:
             background=background,
             base_color=base_color,
             backend=backend,
+            light=resolve_light(light),
+            clip_plane=resolve_clip_plane(clip_plane),
         )
 
     def render_camera(
@@ -356,6 +372,8 @@ class Scene:
         background: RGB | None = None,
         base_color: RGB | None = None,
         backend: str = "auto",
+        light: LightInput = None,
+        clip_plane: ClipPlane | None = None,
     ) -> bytes:
         """Render a single PNG from an arbitrary free :class:`Camera`."""
         return self._native.render_camera(
@@ -371,6 +389,8 @@ class Scene:
             background=background,
             base_color=base_color,
             backend=backend,
+            light=resolve_light(light),
+            clip_plane=resolve_clip_plane(clip_plane),
         )
 
     def render_cameras(
@@ -388,6 +408,8 @@ class Scene:
         background: RGB | None = None,
         base_color: RGB | None = None,
         backend: str = "auto",
+        light: LightInput = None,
+        clip_plane: ClipPlane | None = None,
     ) -> dict[str, bytes]:
         """Render multiple named free cameras in parallel in a single Rust call (preserving order)."""
         if not cameras:
@@ -406,6 +428,8 @@ class Scene:
             background=background,
             base_color=base_color,
             backend=backend,
+            light=resolve_light(light),
+            clip_plane=resolve_clip_plane(clip_plane),
         )
 
     def render_blueprint(
@@ -424,6 +448,8 @@ class Scene:
         background: RGB | None = None,
         base_color: RGB | None = None,
         backend: str = "auto",
+        light: LightInput = None,
+        clip_plane: ClipPlane | None = None,
     ) -> bytes:
         """Render a combined 2x2 engineering drawing PNG (Front | Right / Top | Iso).
 
@@ -445,6 +471,8 @@ class Scene:
             background=background,
             base_color=base_color,
             backend=backend,
+            light=resolve_light(light),
+            clip_plane=resolve_clip_plane(clip_plane),
         )
 
     def save_views(

@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from modelator_render import _native, models
 from modelator_render.camera import ALL_VIEWS, BLUEPRINT_VIEWS, Camera
-from modelator_render.scene import RGB, PartInput, Scene, _validate_views_arg
+from modelator_render.options import (
+    RGB,
+    ClipPlane,
+    Light,
+    LightInput,
+    resolve_clip_plane,
+    resolve_light,
+)
+from modelator_render.scene import PartInput, Scene, _validate_views_arg
+
+__version__: str = _native.__version__
 
 __all__ = [
     "ALL_VIEWS",
     "BLUEPRINT_VIEWS",
     "Camera",
+    "ClipPlane",
+    "Light",
     "Scene",
+    "__version__",
     "models",
     "render",
     "render_3mf",
@@ -39,6 +53,8 @@ def render(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> dict[str, bytes]:
     """Render a triangle mesh into orthographic PNG views.
 
@@ -82,6 +98,8 @@ def render(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
 
 
@@ -99,6 +117,8 @@ def render_parts(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> dict[str, bytes]:
     """Render multiple parts ``[(vertices, triangles), ...]`` or spec ``Part`` dicts in one shared scale."""
     view_list = _validate_views_arg(views)
@@ -116,6 +136,8 @@ def render_parts(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
 
 
@@ -133,6 +155,8 @@ def render_3mf(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` file from disk into orthographic PNG views."""
     view_list = _validate_views_arg(views)
@@ -150,6 +174,8 @@ def render_3mf(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=resolve_light(light),
+        clip_plane=resolve_clip_plane(clip_plane),
     )
 
 
@@ -167,6 +193,8 @@ def render_3mf_bytes(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` archive directly from in-memory bytes (``Model3MF.bytes``)."""
     view_list = _validate_views_arg(views)
@@ -184,6 +212,8 @@ def render_3mf_bytes(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=resolve_light(light),
+        clip_plane=resolve_clip_plane(clip_plane),
     )
 
 
@@ -202,6 +232,8 @@ def render_camera(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> bytes:
     """One-shot free-camera render for a single mesh."""
     return Scene.from_mesh(vertices, triangles).render_camera(
@@ -216,6 +248,8 @@ def render_camera(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
 
 
@@ -234,6 +268,8 @@ def render_cameras(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> dict[str, bytes]:
     """One-shot parallel multi-camera render for a single mesh."""
     return Scene.from_mesh(vertices, triangles).render_cameras(
@@ -248,6 +284,8 @@ def render_cameras(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
 
 
@@ -267,6 +305,8 @@ def render_blueprint(
     background: RGB | None = None,
     base_color: RGB | None = None,
     backend: str = "auto",
+    light: LightInput = None,
+    clip_plane: ClipPlane | None = None,
 ) -> bytes:
     """Render a combined 2x2 engineering drawing PNG from a ``Scene``, ``.3mf`` path, or bytes."""
     if isinstance(source, Scene):
@@ -289,4 +329,6 @@ def render_blueprint(
         background=background,
         base_color=base_color,
         backend=backend,
+        light=light,
+        clip_plane=clip_plane,
     )
