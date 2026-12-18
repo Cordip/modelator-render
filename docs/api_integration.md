@@ -46,7 +46,18 @@ uv sync
 modelator-render = { path = "../modelator/packages/modelator-render", editable = true }
 ```
 
-### Вариант C: Сборка переносимого `.whl` (для Docker / деплоя без Rust в runtime-образе)
+### Вариант C: Готовый `.whl` из GitHub Releases или локальная сборка (без Rust в runtime/Docker)
+
+Готовые колёса для Windows, Linux и macOS публикуются на странице **[GitHub Releases](https://github.com/Cordip/modelator/releases/latest)** — для их установки не нужны ни Rust, ни Visual Studio Build Tools:
+
+```bash
+# Установка готового .whl из релиза:
+uv pip install modelator_render-*.whl
+# или через pip:
+pip install modelator_render-*.whl
+```
+
+Или соберите `.whl` самостоятельно на build-стадии:
 
 ```bash
 # На build-стадии (с установленным Rust + uv):

@@ -1,0 +1,192 @@
+name: Release modelator-render wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Rust & Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Rust core tests
+        run: cargo test -p modelator-render-core
+
+      - name: Build extension and run pytest
+        run: |
+          uv sync
+          uv run --no-sync pytest -v
+
+  build-linux:
+    name: Wheel Linux (${{ matrix.target }})
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build manylinux abi3-py311 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --manifest-path packages/modelator-render/Cargo.toml --out dist -i python3.11
+          sccache: "false"
+          manylinux: 2_28
+
+      - name: Verify standalone wheel without Rust
+        uses: astral-sh/setup-uv@v5
+
+      - name: Smoke-test wheel & pytest
+        run: |
+          uv venv --python 3.12 .verify-venv
+          uv pip install --python .verify-venv dist/*.whl pytest
+          .verify-venv/bin/modelator-render --version
+          .verify-venv/bin/pytest packages/modelator-render/tests -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist/*.whl
+
+  build-windows:
+    name: Wheel Windows (x64)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Windows abi3-py311 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --manifest-path packages/modelator-render/Cargo.toml --out dist -i python
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Smoke-test Windows wheel & pytest
+        shell: pwsh
+        run: |
+          uv venv --python 3.12 .verify-venv
+          uv pip install --python .verify-venv (Get-Item dist/*.whl).FullName pytest
+          .verify-venv/Scripts/modelator-render.exe --version
+          .verify-venv/Scripts/pytest.exe packages/modelator-render/tests -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64
+          path: dist/*.whl
+
+  build-macos:
+    name: Wheel macOS (${{ matrix.target }})
+    needs: test
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64
+            rust_target: aarch64-apple-darwin
+            native_test: true
+          - target: x86_64
+            rust_target: x86_64-apple-darwin
+            native_test: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build macOS abi3-py311 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --manifest-path packages/modelator-render/Cargo.toml --out dist -i python
+
+      - name: Setup uv for native verification
+        if: matrix.native_test
+        uses: astral-sh/setup-uv@v5
+
+      - name: Smoke-test native macOS wheel & pytest
+        if: matrix.native_test
+        run: |
+          uv venv --python 3.12 .verify-venv
+          uv pip install --python .verify-venv dist/*.whl pytest
+          .verify-venv/bin/modelator-render --version
+          .verify-venv/bin/pytest packages/modelator-render/tests -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist/*.whl
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect wheels and generate SHA256SUMS
+        run: |
+          mkdir -p dist
+          find artifacts -name '*.whl' -exec mv {} dist/ \;
+          (cd dist && sha256sum *.whl > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Prebuilt `modelator-render` wheels (`abi3-py311` — Python 3.11, 3.12, 3.13+)
+
+            No Rust toolchain, Visual Studio Build Tools, GPU, or Blender required.
+
+            ### Quick install
+            ```bash
+            # Install as a Python library (replace filename with your platform wheel):
+            uv pip install modelator_render-*.whl
+
+            # Or install globally as the `modelator-render` CLI tool:
+            uv tool install modelator_render-*.whl
+            ```
+          files: |
+            dist/*.whl
+            dist/SHA256SUMS.txt

@@ -110,7 +110,23 @@ modelator/
 
 ## Установка
 
-Для сборки из исходников понадобятся **3 обязательных компонента**: `git`, `uv` (сам скачает Python ≥ 3.11) и **Rust ≥ 1.88** (`rustup`/`cargo`) с системным C-линкером. GPU, OpenGL, X11 и системные библиотеки вроде Mesa/VTK **не требуются**.
+### Быстрая установка из готового релиза (без Rust и Visual Studio)
+
+На странице **[GitHub Releases](https://github.com/Cordip/modelator/releases/latest)** собираются готовые бинарные колёса (`.whl`, `abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
+
+```bash
+# Установить библиотеку из скачанного .whl (Rust и C-компилятор не нужны):
+uv pip install modelator_render-*.whl
+
+# Или установить сразу как глобальную CLI-утилиту `modelator-render`:
+uv tool install modelator_render-*.whl
+```
+
+---
+
+### Сборка из исходников
+
+Для разработки и сборки из исходников понадобятся **3 обязательных компонента**: `git`, `uv` (сам скачает Python ≥ 3.11) и **Rust ≥ 1.88** (`rustup`/`cargo`) с системным C-линкером. GPU, OpenGL, X11 и системные библиотеки вроде Mesa/VTK **не требуются**.
 
 ### Шаг 1. Установите зависимости окружения
 
@@ -155,7 +171,11 @@ modelator/
   ```bash
   xcode-select --install
   ```
-- **Windows**: установите **Visual Studio Build Tools** с компонентом **«Разработка классических приложений на C++» (Desktop development with C++)** — <https://visualstudio.microsoft.com/visual-cpp-build-tools/> (если ставили Rust через `rustup-init.exe`, установщик предложит поставить их автоматически).
+- **Windows (PowerShell, через `winget`, без браузера)**:
+  ```powershell
+  winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  ```
+  Альтернативно: если ставили Rust через `rustup-init.exe`, установщик сам предложит поставить минимальные Visual Studio Build Tools автоматически; при необходимости их также можно скачать вручную с <https://visualstudio.microsoft.com/visual-cpp-build-tools/> (компонент **«Разработка классических приложений на C++» / Desktop development with C++**).
 
 #### 4) Опционально: Blender 4.2+ / 5.x
 
@@ -280,10 +300,13 @@ shots = scene.render_cameras(
 ### Установка как глобальный CLI-инструмент
 
 ```bash
-# Из локального клона репозитория:
+# 1) Из готового .whl со страницы GitHub Releases (без Rust и Visual Studio):
+uv tool install modelator_render-*.whl
+
+# 2) Из локального клона репозитория (сборка из исходников, нужен Rust >= 1.88):
 uv tool install ./packages/modelator-render
 
-# Или напрямую из GitHub (нужен Rust >= 1.88):
+# 3) Напрямую из GitHub (сборка из исходников, нужен Rust >= 1.88):
 uv tool install "git+https://github.com/Cordip/modelator.git#subdirectory=packages/modelator-render"
 ```
 
