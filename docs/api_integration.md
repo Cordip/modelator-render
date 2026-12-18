@@ -10,7 +10,16 @@
 
 ## 1. Подключение пакета в свой проект
 
-### Вариант A: Внутри `uv`-проекта (из Git-репозитория)
+### Вариант A: Из PyPI (рекомендуется — без Rust и Visual Studio)
+
+Готовые бинарные колёса (`abi3-py311`) для Windows, Linux и macOS опубликованы на **[PyPI](https://pypi.org/project/modelator-render/)**:
+
+```bash
+uv add modelator-render
+# или: pip install modelator-render
+```
+
+### Вариант B: Внутри `uv`-проекта (из Git-репозитория, сборка из исходников)
 
 Добавьте зависимость в `pyproject.toml` вашего сервиса (пакет живёт в подкаталоге `packages/modelator-render`):
 
@@ -39,14 +48,14 @@ uv sync
 
 `uv` сам скачает нужную версию Python (≥ 3.11) и автоматически соберёт Rust-модуль `modelator_render._native` в `release`-режиме через `maturin` (на машине должен быть установлен `rustup`/`cargo` ≥ 1.88 и системный C-линкер — см. [инструкцию по установке в README](../README.md#установка)).
 
-### Вариант B: Локальная path-зависимость (monorepo / соседняя папка)
+### Вариант C: Локальная path-зависимость (monorepo / соседняя папка)
 
 ```toml
 [tool.uv.sources]
 modelator-render = { path = "../modelator-render/packages/modelator-render", editable = true }
 ```
 
-### Вариант C: Готовый `.whl` из GitHub Releases или локальная сборка (без Rust в runtime/Docker)
+### Вариант D: Готовый `.whl` из GitHub Releases или локальная сборка (без Rust в runtime/Docker)
 
 Готовые колёса для Windows, Linux и macOS публикуются на странице **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** — для их установки не нужны ни Rust, ни Visual Studio Build Tools:
 

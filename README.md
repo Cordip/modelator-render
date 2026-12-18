@@ -108,16 +108,20 @@ modelator-render/
 
 ## Установка
 
-### Быстрая установка из готового релиза (без Rust и Visual Studio)
+### Быстрая установка из PyPI (без Rust и Visual Studio)
 
-На странице **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** собираются готовые бинарные колёса (`.whl`, `abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
+Готовые бинарные колёса (`abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) публикуются на **[PyPI](https://pypi.org/project/modelator-render/)** и в **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
 
 ```bash
-# Установить библиотеку из скачанного .whl (Rust и C-компилятор не нужны):
-uv pip install modelator_render-*.whl
+# Как библиотека Python (Rust и C-компилятор не нужны):
+uv pip install modelator-render
+# или: pip install modelator-render
 
-# Или установить сразу как глобальную CLI-утилиту `modelator-render`:
-uv tool install modelator_render-*.whl
+# Как глобальная CLI-утилита `modelator-render`:
+uv tool install modelator-render
+
+# Или разовый запуск без установки:
+uvx modelator-render --version
 ```
 
 ---
@@ -298,14 +302,14 @@ shots = scene.render_cameras(
 ### Установка как глобальный CLI-инструмент
 
 ```bash
-# 1) Из готового .whl со страницы GitHub Releases (без Rust и Visual Studio):
-uv tool install modelator_render-*.whl
+# 1) Из PyPI (без Rust и Visual Studio, готовые бинарные колёса):
+uv tool install modelator-render
+
+# Или разовый запуск без установки:
+uvx modelator-render blueprint model.3mf --out sheet.png
 
 # 2) Из локального клона репозитория (сборка из исходников, нужен Rust >= 1.88):
 uv tool install ./packages/modelator-render
-
-# 3) Напрямую из GitHub (сборка из исходников, нужен Rust >= 1.88):
-uv tool install "git+https://github.com/Cordip/modelator-render.git#subdirectory=packages/modelator-render"
 ```
 
 ### Основные команды CLI

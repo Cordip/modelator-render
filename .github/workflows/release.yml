@@ -30,6 +30,25 @@ jobs:
           uv sync
           uv run --no-sync pytest -v
 
+  build-sdist:
+    name: Source distribution (sdist)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist
+        run: uv build --package modelator-render --sdist --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
   build-linux:
     name: Wheel Linux (${{ matrix.target }})
     needs: test
@@ -155,7 +174,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-sdist, build-linux, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -163,11 +182,11 @@ jobs:
         with:
           path: artifacts
 
-      - name: Collect wheels and generate SHA256SUMS
+      - name: Collect distributions and generate SHA256SUMS
         run: |
           mkdir -p dist
-          find artifacts -name '*.whl' -exec mv {} dist/ \;
-          (cd dist && sha256sum *.whl > SHA256SUMS.txt)
+          find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Create GitHub Release
@@ -179,14 +198,37 @@ jobs:
 
             No Rust toolchain, Visual Studio Build Tools, GPU, or Blender required.
 
-            ### Quick install
+            ### Quick install from PyPI
             ```bash
-            # Install as a Python library (replace filename with your platform wheel):
-            uv pip install modelator_render-*.whl
-
-            # Or install globally as the `modelator-render` CLI tool:
-            uv tool install modelator_render-*.whl
+            uv pip install modelator-render       # Python library
+            uv tool install modelator-render      # global CLI tool
+            uvx modelator-render --version        # run without installing
             ```
           files: |
             dist/*.whl
+            dist/*.tar.gz
             dist/SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build-sdist, build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/modelator-render
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect distributions
+        run: |
+          mkdir -p dist
+          find artifacts -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          ls -lh dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

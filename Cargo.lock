@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "modelator-render"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "modelator-render-core",
  "pyo3",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "modelator-render-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32fast",
  "fast-float2",

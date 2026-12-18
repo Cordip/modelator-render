@@ -5,15 +5,34 @@ build-backend = "maturin"
 [project]
 name = "modelator-render"
 dynamic = ["version"]
-description = "Fast, low-memory CPU 3MF & mesh renderer for AI agents (Rust/PyO3)"
+description = "Fast, low-memory pure-CPU 3MF & triangle mesh renderer for Python and AI agents (Rust/PyO3)"
 readme = "README.md"
 requires-python = ">=3.11"
+authors = [
+    { name = "Cordip", email = "max.14.rg@gmail.com" },
+]
+keywords = ["3mf", "3d", "renderer", "cad", "mesh", "rasterizer", "bvh", "rust", "pyo3", "ai-agents"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Multimedia :: Graphics :: 3D Rendering",
+    "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Cordip/modelator-render"
+Repository = "https://github.com/Cordip/modelator-render"
+Documentation = "https://github.com/Cordip/modelator-render/blob/main/docs/api_integration.md"
+Releases = "https://github.com/Cordip/modelator-render/releases"
 
 [project.scripts]
 modelator-render = "modelator_render.cli:main"
