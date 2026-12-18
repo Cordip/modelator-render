@@ -21,14 +21,14 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-modelator-render = { git = "https://github.com/Cordip/modelator.git", subdirectory = "packages/modelator-render" }
+modelator-render = { git = "https://github.com/Cordip/modelator-render.git", subdirectory = "packages/modelator-render" }
 ```
 
 Или по SSH:
 
 ```toml
 [tool.uv.sources]
-modelator-render = { git = "ssh://git@github.com/Cordip/modelator.git", subdirectory = "packages/modelator-render" }
+modelator-render = { git = "ssh://git@github.com/Cordip/modelator-render.git", subdirectory = "packages/modelator-render" }
 ```
 
 Затем выполните:
@@ -43,12 +43,12 @@ uv sync
 
 ```toml
 [tool.uv.sources]
-modelator-render = { path = "../modelator/packages/modelator-render", editable = true }
+modelator-render = { path = "../modelator-render/packages/modelator-render", editable = true }
 ```
 
 ### Вариант C: Готовый `.whl` из GitHub Releases или локальная сборка (без Rust в runtime/Docker)
 
-Готовые колёса для Windows, Linux и macOS публикуются на странице **[GitHub Releases](https://github.com/Cordip/modelator/releases/latest)** — для их установки не нужны ни Rust, ни Visual Studio Build Tools:
+Готовые колёса для Windows, Linux и macOS публикуются на странице **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** — для их установки не нужны ни Rust, ни Visual Studio Build Tools:
 
 ```bash
 # Установка готового .whl из релиза:

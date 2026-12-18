@@ -23,8 +23,8 @@ modelator-render --version
 # 2) Inside a uv workspace containing modelator-render:
 uv run modelator-render --version
 
-# 3) Install globally as a uv tool (one-time, requires Rust >= 1.88):
-uv tool install "git+https://github.com/Cordip/modelator.git#subdirectory=packages/modelator-render"
+# 3) Install globally as a uv tool (one-time, requires Rust >= 1.88; or install prebuilt .whl from Releases):
+uv tool install "git+https://github.com/Cordip/modelator-render.git#subdirectory=packages/modelator-render"
 # Or from a local checkout:
 uv tool install ./packages/modelator-render
 ```

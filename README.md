@@ -1,8 +1,6 @@
-# modelator
+# modelator-render
 
-Монорепозиторий проекта НГУ **modelator** (технологическое предпринимательство) в архитектуре **Dual Workspace (`Cargo workspace` + `uv workspace`)**.
-
-Первый готовый модуль — **`modelator-render`**: CPU-рендерер `.3mf` и треугольных мешей на **Rust + PyO3 (`abi3-py311`)**. Работает полностью на CPU без GPU, OpenGL, X11, EGL и браузера и собирается автоматически одной командой `uv sync`.
+Быстрый CPU-рендерер `.3mf` и треугольных мешей на **Rust + PyO3 (`abi3-py311`)** для ИИ-агентов и Python-проектов (модуль проекта НГУ **modelator**, Dual Workspace: `Cargo workspace` + `uv workspace`). Работает полностью на CPU без GPU, OpenGL, X11, EGL и браузера и собирается автоматически одной командой `uv sync` (или ставится из готового `.whl`).
 
 ---
 
@@ -59,7 +57,7 @@
 ## Структура репозитория
 
 ```text
-modelator/
+modelator-render/
 ├── .agents/
 │   └── skills/modelator-render/    # Agent Skill (SKILL.md + references) для ИИ-агентов
 ├── Cargo.toml                      # Root Cargo workspace (crates/*, packages/*)
@@ -112,7 +110,7 @@ modelator/
 
 ### Быстрая установка из готового релиза (без Rust и Visual Studio)
 
-На странице **[GitHub Releases](https://github.com/Cordip/modelator/releases/latest)** собираются готовые бинарные колёса (`.whl`, `abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
+На странице **[GitHub Releases](https://github.com/Cordip/modelator-render/releases/latest)** собираются готовые бинарные колёса (`.whl`, `abi3-py311` — один файл подходит сразу для Python 3.11, 3.12, 3.13+) для **Windows (x64)**, **Linux (x86_64 / aarch64)** и **macOS (arm64 / x86_64)**.
 
 ```bash
 # Установить библиотеку из скачанного .whl (Rust и C-компилятор не нужны):
@@ -195,8 +193,8 @@ cargo --version
 ### Шаг 2. Клонирование и сборка проекта
 
 ```bash
-git clone https://github.com/Cordip/modelator.git
-cd modelator
+git clone https://github.com/Cordip/modelator-render.git
+cd modelator-render
 uv sync
 ```
 
@@ -307,7 +305,7 @@ uv tool install modelator_render-*.whl
 uv tool install ./packages/modelator-render
 
 # 3) Напрямую из GitHub (сборка из исходников, нужен Rust >= 1.88):
-uv tool install "git+https://github.com/Cordip/modelator.git#subdirectory=packages/modelator-render"
+uv tool install "git+https://github.com/Cordip/modelator-render.git#subdirectory=packages/modelator-render"
 ```
 
 ### Основные команды CLI
