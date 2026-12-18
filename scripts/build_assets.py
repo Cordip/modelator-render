@@ -45,6 +45,16 @@ HIGH_POLY_JOBS: list[tuple[str, Path, Path]] = [
         EXPERIMENTS_DIR / "hard_surface_trio" / "planetary_rover" / "build_model.py",
         EXPERIMENTS_DIR / "hard_surface_trio" / "planetary_rover" / "planetary_rover.3mf",
     ),
+    (
+        "space_trooper",
+        EXPERIMENTS_DIR / "miniatures" / "space_trooper" / "build_model.py",
+        EXPERIMENTS_DIR / "miniatures" / "space_trooper" / "space_trooper.3mf",
+    ),
+    (
+        "siege_dreadnought",
+        EXPERIMENTS_DIR / "miniatures" / "siege_dreadnought" / "build_model.py",
+        EXPERIMENTS_DIR / "miniatures" / "siege_dreadnought" / "siege_dreadnought.3mf",
+    ),
 ]
 
 PREVIEW_CAMERAS: dict[str, tuple[str, float, float, float]] = {
@@ -57,6 +67,8 @@ PREVIEW_CAMERAS: dict[str, tuple[str, float, float, float]] = {
     "cinema_prime_lens": ("high_poly", 38.0, 22.0, 0.57),
     "flanged_gate_valve": ("high_poly", -48.0, 26.0, 0.56),
     "planetary_rover": ("high_poly", -40.0, 26.0, 0.55),
+    "space_trooper": ("high_poly", -126.0, 22.0, 0.56),
+    "siege_dreadnought": ("high_poly", -128.0, 24.0, 0.56),
 }
 
 
