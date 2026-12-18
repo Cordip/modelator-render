@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Developer & CI tooling**: GitHub Actions CI (`ci.yml` with `cargo fmt`, `cargo clippy`, `cargo test`, `ruff`, `mypy`, `pytest`, and example smoke runs), `AGENTS.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `modelator_render.__version__`.
 
 ### Changed
-- Reorganized `experiments/` model generators into `examples/models/high_poly/` (Blender SubD scripts + references) and `examples/models/low_poly/` (pure-Python procedural models), removing duplicate rendered PNGs and obsolete pilot clamp drafts.
+- Reorganized `experiments/` model generators into `examples/high_poly/` (Blender SubD scripts + references) and `examples/low_poly/` (pure-Python procedural models), removing duplicate rendered PNGs and obsolete pilot clamp drafts.
 - Synchronized root `pyproject.toml` and `Cargo.toml` workspace versions (`0.3.0`).
 - Added STL/OBJ import roadmap item (`docs/backlog/004-stl-obj-import.md`).
 

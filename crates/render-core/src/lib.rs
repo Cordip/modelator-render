@@ -1442,4 +1442,155 @@ mod tests {
             assert_ne!(png_cut, png_empty);
         }
     }
+
+    #[test]
+    fn regression_v030_review_backlit_specular_memory_tri_props_and_font_inf() {
+        use crate::camera::CameraSpec;
+        use crate::font::{
+            badge_size_px, draw_badge_in_band, draw_text_in_band, text_height_px, text_width_px,
+            FontWeight,
+        };
+        use crate::rasterizer::{
+            render_single_camera, AaMode, LightConfig, RenderBackend, RenderOptions,
+        };
+        use crate::threemf::parse_3mf_bytes;
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        // #2: Backlit key_dir=(0, 0, +1) must produce zero specular flash in both backends.
+        let (cv, ct) = make_unit_cube();
+        let sc = Scene::from_owned_mesh(cv, ct, 0, None).unwrap();
+        let cam = CameraSpec::Preset {
+            name: "front".into(),
+            zoom: 1.0,
+        };
+        let backlit_spec = LightConfig {
+            key_dir: [0.0, 0.0, 1.0],
+            specular: 0.5,
+            ambient: 0.2,
+            rim: 0.0,
+            ..LightConfig::default()
+        };
+        let backlit_nospec = LightConfig {
+            specular: 0.0,
+            ..backlit_spec
+        };
+        for backend in [RenderBackend::Raster, RenderBackend::Bvh4] {
+            let p_spec = render_single_camera(
+                &sc,
+                &cam,
+                &RenderOptions {
+                    width: 64,
+                    height: 64,
+                    aa_mode: AaMode::None,
+                    cavity: false,
+                    backend,
+                    light: backlit_spec,
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+            let p_no = render_single_camera(
+                &sc,
+                &cam,
+                &RenderOptions {
+                    width: 64,
+                    height: 64,
+                    aa_mode: AaMode::None,
+                    cavity: false,
+                    backend,
+                    light: backlit_nospec,
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                p_spec, p_no,
+                "Backlit specular flash detected in {backend:?}"
+            );
+        }
+
+        // #5 & #6: tri_colors memory_bytes accounting, pid="0" rejected, partial p1+p2 averages (c1, c2, c1).
+        let make_zip = |xml: &str| -> Vec<u8> {
+            let mut cur = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cur);
+                z.start_file("3D/3dmodel.model", SimpleFileOptions::default())
+                    .unwrap();
+                z.write_all(xml.as_bytes()).unwrap();
+                z.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+        let partial_p2 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <basematerials id="1">
+      <base name="black" displaycolor="#000000"/>
+      <base name="white" displaycolor="#FFFFFF"/>
+    </basematerials>
+    <object id="2" type="surface" pid="1" pindex="0">
+      <mesh>
+        <vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices>
+        <triangles><triangle v1="0" v2="1" v3="2" p1="0" p2="1"/></triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"##;
+        let sc_p2 = parse_3mf_bytes(&make_zip(partial_p2)).unwrap();
+        // (0 + 255 + 0 + 1) / 3 = 85
+        assert_eq!(
+            sc_p2.triangle_embedded_color(0, sc_p2.parts[0].color),
+            Some([85, 85, 85])
+        );
+        let mut sc_uncolored = sc_p2.clone();
+        sc_uncolored.tri_colors.clear();
+        sc_uncolored.tri_colors.shrink_to_fit();
+        assert!(sc_p2.memory_bytes() > sc_uncolored.memory_bytes());
+
+        let bad_pid0 = partial_p2.replace(r#"p1="0" p2="1""#, r#"pid="0" p1="0""#);
+        assert!(parse_3mf_bytes(&make_zip(&bad_pid0)).is_err());
+
+        // #10: Non-finite size_px in font.rs never panics or overflows.
+        for bad_sz in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -5.0] {
+            let _ = text_width_px("ABC", bad_sz, FontWeight::Regular);
+            let _ = text_height_px(bad_sz, FontWeight::Bold);
+            let _ = badge_size_px("ABC", bad_sz, FontWeight::Bold, 4, 2);
+            let mut band = vec![240u8; 32 * 16 * 3];
+            draw_text_in_band(
+                &mut band,
+                32,
+                0,
+                16,
+                "ABC",
+                0,
+                0,
+                0,
+                32,
+                bad_sz,
+                FontWeight::Regular,
+                [0, 0, 0],
+            );
+            draw_badge_in_band(
+                &mut band,
+                32,
+                0,
+                16,
+                "ABC",
+                usize::MAX - 2,
+                usize::MAX - 2,
+                0,
+                32,
+                bad_sz,
+                FontWeight::Bold,
+                4,
+                2,
+                [0, 0, 0],
+                [255, 255, 255],
+                200,
+                [128, 128, 128],
+            );
+        }
+    }
 }

@@ -600,6 +600,7 @@ impl Scene {
         self.vertices.capacity() * std::mem::size_of::<[f32; 3]>()
             + self.indices.capacity() * std::mem::size_of::<[u32; 3]>()
             + self.parts.capacity() * std::mem::size_of::<PartSpan>()
+            + self.tri_colors.capacity() * std::mem::size_of::<u32>()
             + name_bytes
             + meshlet_bytes
             + bvh_bytes

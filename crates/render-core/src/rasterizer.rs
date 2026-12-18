@@ -247,7 +247,7 @@ impl LightConfig {
         let half_vec = if hlen > 1e-12 && hlen.is_finite() {
             Vec3::new((hx / hlen) as f32, (hy / hlen) as f32, (hz / hlen) as f32)
         } else {
-            Vec3::new(0.0, 0.0, -1.0)
+            Vec3::new(0.0, 0.0, 0.0)
         };
         ResolvedLight {
             key,
@@ -683,7 +683,7 @@ pub(crate) fn shade_triangle(
         1.0,
     );
 
-    let spec = if light.specular > 0.0 {
+    let spec = if light.specular > 0.0 && diff_key > 0.0 {
         let ndoth = fmax(normal.dot(light.half_vec), 0.0);
         if (light.shininess - 16.0).abs() < 1e-4 {
             let s2 = ndoth * ndoth;
@@ -759,8 +759,31 @@ fn clip_world_triangle_plane(
         cp.signed_dist_f64(verts[2]),
     ];
     let inside = [dists[0] >= 0.0, dists[1] >= 0.0, dists[2] >= 0.0];
+    let mut max_coord = cp.offset.abs() as f64;
+    for v in &verts {
+        max_coord = max_coord.max(v[0].abs()).max(v[1].abs()).max(v[2].abs());
+    }
+    let dup_eps = (max_coord * 1e-12).max(f64::MIN_POSITIVE);
+    let dup_eps_sq = dup_eps * dup_eps;
+
     let mut poly = [[0.0f64; 3]; 4];
     let mut count = 0usize;
+
+    let push_unique = |poly: &mut [[f64; 3]; 4], count: &mut usize, pt: [f64; 3]| {
+        if *count > 0 {
+            let prev = poly[*count - 1];
+            let dx = pt[0] - prev[0];
+            let dy = pt[1] - prev[1];
+            let dz = pt[2] - prev[2];
+            if dx * dx + dy * dy + dz * dz <= dup_eps_sq {
+                return;
+            }
+        }
+        if *count < 4 {
+            poly[*count] = pt;
+            *count += 1;
+        }
+    };
 
     for i in 0..3 {
         let j = (i + 1) % 3;
@@ -771,9 +794,8 @@ fn clip_world_triangle_plane(
         let a_in = inside[i];
         let b_in = inside[j];
 
-        if a_in && count < 4 {
-            poly[count] = a;
-            count += 1;
+        if a_in {
+            push_unique(&mut poly, &mut count, a);
         }
         if a_in != b_in {
             // Canonical ordering by distance (then coordinates) keeps shared edges watertight.
@@ -793,10 +815,17 @@ fn clip_world_triangle_plane(
                 lo[1] + t * (hi[1] - lo[1]),
                 lo[2] + t * (hi[2] - lo[2]),
             ];
-            if count < 4 {
-                poly[count] = pt;
-                count += 1;
-            }
+            push_unique(&mut poly, &mut count, pt);
+        }
+    }
+    if count >= 2 {
+        let first = poly[0];
+        let last = poly[count - 1];
+        let dx = last[0] - first[0];
+        let dy = last[1] - first[1];
+        let dz = last[2] - first[2];
+        if dx * dx + dy * dy + dz * dz <= dup_eps_sq {
+            count -= 1;
         }
     }
 

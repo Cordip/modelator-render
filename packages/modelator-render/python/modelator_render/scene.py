@@ -18,6 +18,7 @@ from modelator_render.options import (
     LightInput,
     resolve_clip_plane,
     resolve_light,
+    validate_rgb,
 )
 
 MeshTuple = tuple[Any, Any]
@@ -145,12 +146,7 @@ def _unpack_part(part: PartInput) -> tuple[Any, Any, str | None, RGB | None]:
         part_id = part.get("id")
         name = str(part_id) if part_id is not None else None
         raw_color = part.get("color")
-        color: RGB | None = None
-        if raw_color is not None:
-            vals = tuple(int(c) for c in raw_color)
-            if len(vals) != 3 or any(c < 0 or c > 255 for c in vals):
-                raise ValueError(f"Part color must be 3 ints in 0..255, got {raw_color!r}")
-            color = (vals[0], vals[1], vals[2])
+        color = validate_rgb(raw_color, "Part color")
         if "mesh" in part and isinstance(part["mesh"], Mapping):
             mesh = part["mesh"]
             return mesh["vertices"], mesh["triangles"], name, color
@@ -350,8 +346,8 @@ class Scene:
             backface_culling=backface_culling,
             show_grid=show_grid,
             cavity=cavity,
-            background=background,
-            base_color=base_color,
+            background=validate_rgb(background, "background"),
+            base_color=validate_rgb(base_color, "base_color"),
             backend=backend,
             light=resolve_light(light),
             clip_plane=resolve_clip_plane(clip_plane),
@@ -386,8 +382,8 @@ class Scene:
             backface_culling=backface_culling,
             show_grid=show_grid,
             cavity=cavity,
-            background=background,
-            base_color=base_color,
+            background=validate_rgb(background, "background"),
+            base_color=validate_rgb(base_color, "base_color"),
             backend=backend,
             light=resolve_light(light),
             clip_plane=resolve_clip_plane(clip_plane),
@@ -425,8 +421,8 @@ class Scene:
             backface_culling=backface_culling,
             show_grid=show_grid,
             cavity=cavity,
-            background=background,
-            base_color=base_color,
+            background=validate_rgb(background, "background"),
+            base_color=validate_rgb(base_color, "base_color"),
             backend=backend,
             light=resolve_light(light),
             clip_plane=resolve_clip_plane(clip_plane),
@@ -468,8 +464,8 @@ class Scene:
             show_grid=show_grid,
             backface_culling=backface_culling,
             cavity=cavity,
-            background=background,
-            base_color=base_color,
+            background=validate_rgb(background, "background"),
+            base_color=validate_rgb(base_color, "base_color"),
             backend=backend,
             light=resolve_light(light),
             clip_plane=resolve_clip_plane(clip_plane),

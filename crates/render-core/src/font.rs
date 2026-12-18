@@ -1112,8 +1112,17 @@ fn build_glyph(p: &mut Outline, ch: char, v: i32, h: i32, size: f32) {
 }
 
 #[inline(always)]
+fn sanitize_size_px(size_px: f32) -> f32 {
+    if size_px.is_finite() {
+        size_px.clamp(1.0, 2048.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline(always)]
 fn advance_px(size_px: f32) -> f32 {
-    (size_px.max(1.0) * ADVANCE_RATIO).max(1.0)
+    (sanitize_size_px(size_px) * ADVANCE_RATIO).max(1.0)
 }
 
 /// Horizontal pixel width of `text` rendered at `size_px`.
@@ -1127,7 +1136,7 @@ pub fn text_width_px(text: &str, size_px: f32, _weight: FontWeight) -> usize {
 
 /// Tight cap/line pixel height of `text` rendered at `size_px`.
 pub fn text_height_px(size_px: f32, _weight: FontWeight) -> usize {
-    (size_px.max(1.0) * 0.92).ceil().max(1.0) as usize
+    (sanitize_size_px(size_px) * 0.92).ceil().max(1.0) as usize
 }
 
 const SAMPLES: usize = 8;
@@ -1212,7 +1221,7 @@ pub fn draw_text_in_band(
     weight: FontWeight,
     color: [u8; 3],
 ) {
-    let s = size_px.max(1.0);
+    let s = sanitize_size_px(size_px);
     let line_h = text_height_px(s, weight);
     let start_y = band_y0.saturating_sub(y0);
     let end_y = (band_y0 + band_h).saturating_sub(y0).min(line_h);
@@ -1313,7 +1322,10 @@ pub fn badge_size_px(
 ) -> (usize, usize) {
     let tw = text_width_px(text, size_px, weight);
     let th = text_height_px(size_px, weight);
-    (tw + pad_x * 2, th + pad_y * 2)
+    (
+        tw.saturating_add(pad_x.saturating_mul(2)),
+        th.saturating_add(pad_y.saturating_mul(2)),
+    )
 }
 
 /// Draw a subtle CAD pill/badge (translucent background + hairline border + anti-aliased text)
@@ -1339,15 +1351,14 @@ pub fn draw_badge_in_band(
     border_color: [u8; 3],
 ) {
     let (bw, bh) = badge_size_px(text, size_px, weight, pad_x, pad_y);
-    let band_y1 = band_y0 + band_h;
-    if y0 >= band_y1 || y0 + bh <= band_y0 || clip_x0 >= clip_x1 {
-        return;
-    }
-
+    let band_y1 = band_y0.saturating_add(band_h);
     let rx0 = x0;
     let ry0 = y0;
-    let rx1 = x0 + bw;
-    let ry1 = y0 + bh;
+    let rx1 = x0.saturating_add(bw);
+    let ry1 = y0.saturating_add(bh);
+    if ry0 >= band_y1 || ry1 <= band_y0 || clip_x0 >= clip_x1 {
+        return;
+    }
 
     let y_start = ry0.max(band_y0);
     let y_end = ry1.min(band_y1);

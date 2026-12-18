@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.8,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -7,7 +7,8 @@ name = "modelator-render"
 dynamic = ["version"]
 description = "Fast, low-memory pure-CPU 3MF & triangle mesh renderer for Python and AI agents (Rust/PyO3)"
 readme = "README.md"
-license = { text = "MIT OR Apache-2.0" }
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.11"
 authors = [
     { name = "Cordip", email = "max.14.rg@gmail.com" },
@@ -17,8 +18,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
@@ -55,6 +54,8 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "Cargo.toml" },
     { file = "README.md" },
+    { file = "LICENSE-MIT" },
+    { file = "LICENSE-APACHE" },
     { file = "src/**/*.rs" },
     { file = "python/**/*.py" },
     { file = "python/**/*.pyi" },

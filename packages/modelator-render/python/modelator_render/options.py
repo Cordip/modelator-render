@@ -14,23 +14,36 @@ ClipAxis = Literal["x", "y", "z"]
 
 
 def _vec3(v: Vec3, name: str) -> tuple[float, float, float]:
-    if isinstance(v, (str, bytes)):
+    if isinstance(v, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a 3-element numeric sequence, not {type(v).__name__}")
-    vals = tuple(float(x) for x in v)
-    if len(vals) != 3:
-        raise ValueError(f"{name} must contain exactly 3 numbers, got {len(vals)}")
-    return (vals[0], vals[1], vals[2])
+    raw = tuple(v)
+    if len(raw) != 3:
+        raise ValueError(f"{name} must contain exactly 3 numbers, got {len(raw)}")
+    for x in raw:
+        if isinstance(x, bool):
+            raise TypeError(f"{name} coordinates must be numbers, not bool")
+    return (float(raw[0]), float(raw[1]), float(raw[2]))
 
 
 def _rgb(v: RGB | Sequence[int] | None, name: str) -> RGB | None:
     if v is None:
         return None
-    if isinstance(v, (str, bytes)):
+    if isinstance(v, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a 3-element RGB tuple, not {type(v).__name__}")
-    vals = tuple(int(x) for x in v)
-    if len(vals) != 3 or any(c < 0 or c > 255 for c in vals):
+    raw = tuple(v)
+    if len(raw) != 3:
         raise ValueError(f"{name} must be 3 integers in 0..255, got {v!r}")
-    return (vals[0], vals[1], vals[2])
+    out: list[int] = []
+    for c in raw:
+        if isinstance(c, bool) or not isinstance(c, int):
+            raise TypeError(f"{name} channels must be integers in 0..255, not {type(c).__name__}")
+        if c < 0 or c > 255:
+            raise ValueError(f"{name} must be 3 integers in 0..255, got {v!r}")
+        out.append(c)
+    return (out[0], out[1], out[2])
+
+
+validate_rgb = _rgb
 
 
 class Light:

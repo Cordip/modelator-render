@@ -1994,3 +1994,65 @@ def test_custom_lighting_and_clip_plane_raster_and_bvh4() -> None:
         sc.render_views(["front"], width=32, height=32, light=123)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         sc.render_views(["front"], width=32, height=32, clip_plane="x:0")  # type: ignore[arg-type]
+
+
+def test_regression_v030_review_backlit_rgb_validation_and_3mf_tri_props() -> None:
+    """Regression tests for pre-v0.3.0 review findings #2, #4, #5, #6."""
+    sc = Scene.from_mesh(*mr.models.make_box(-10, 10, -10, 10, 0, 20))
+
+    # #2: Backlit key light (0, 0, +1) must not trigger a specular flash in raster or bvh4.
+    backlit_spec = mr.Light.custom(key_dir=(0.0, 0.0, 1.0), specular=0.5, ambient=0.2, rim=0.0)
+    backlit_no_spec = mr.Light.custom(key_dir=(0.0, 0.0, 1.0), specular=0.0, ambient=0.2, rim=0.0)
+    for backend in ("raster", "bvh4"):
+        p1 = sc.render_views(
+            ["front"], width=64, height=64, ssaa=False, cavity=False, backend=backend, light=backlit_spec
+        )["front"]
+        p2 = sc.render_views(
+            ["front"], width=64, height=64, ssaa=False, cavity=False, backend=backend, light=backlit_no_spec
+        )["front"]
+        assert p1 == p2, f"Backlit specular flash in {backend}"
+
+    # #4: Strict RGB & Vec3 validation rejects floats, bools, str, bytes, bytearray.
+    v, t = mr.models.make_box(0, 10, 0, 10, 0, 10)
+    for bad_rgb in ((0.5, 0.2, 0.8), (True, False, True), "123", b"\x01\x02\x03", bytearray(b"abc")):
+        with pytest.raises(TypeError):
+            Scene.from_parts([{"id": "p", "vertices": v, "triangles": t, "color": bad_rgb}])
+        with pytest.raises(TypeError):
+            mr.ClipPlane.axis("x", 0.0, section_tint=bad_rgb)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            sc.render_views(["front"], width=32, height=32, base_color=bad_rgb)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            sc.render_views(["front"], width=32, height=32, background=bad_rgb)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        mr.Light.custom(key_dir=bytearray(b"abc"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        mr.Light.custom(key_dir=(True, 0.0, -1.0))
+
+    # #6: <triangle pid="0"> rejected; partial p1+p2 averages (c1, c2, c1).
+    xml_p2 = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <basematerials id="1">
+      <base name="black" displaycolor="#000000"/>
+      <base name="white" displaycolor="#FFFFFF"/>
+    </basematerials>
+    <object id="2" type="surface" pid="1" pindex="0">
+      <mesh>
+        <vertices><vertex x="-10" y="0" z="-10"/><vertex x="10" y="0" z="-10"/><vertex x="0" y="0" z="10"/></vertices>
+        <triangles><triangle v1="0" v2="1" v3="2" p1="0" p2="1"/></triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"""
+    sc_p2 = Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": xml_p2}))
+    w, _, rgb_p2 = decode_png_rgb(
+        sc_p2.render_views(["front"], width=64, height=64, ssaa=False, cavity=False, light="flat")["front"]
+    )
+    cr, cg, cb = get_pixel(rgb_p2, w, 32, 36)
+    assert cr > 40 and abs(cr - cg) <= 2 and abs(cg - cb) <= 2, f"Expected averaged gray, got {(cr, cg, cb)}"
+
+    with pytest.raises(ValueError, match="pid"):
+        Scene.from_3mf_bytes(
+            build_zip_3mf({"3D/3dmodel.model": xml_p2.replace('p1="0" p2="1"', 'pid="0" p1="0"')})
+        )

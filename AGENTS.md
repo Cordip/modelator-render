@@ -13,7 +13,7 @@ Guide for AI coding agents working in this repository.
   - `python/modelator_render/` — Typed Python wrapper (`Scene`, `Camera`, `Light`, `ClipPlane`, `models`, `cli`, `_native.pyi`, `py.typed`)
   - `tests/` — `test_render.py` and `test_cli.py` (positive, edge, negative, and backend-parity tests)
 - `.agents/skills/modelator-render/` — Agent Skill (`SKILL.md` + `references/cli_and_api.md`)
-- `examples/` — Runnable Python API examples (`01_quickstart_blueprint.py`..`04_benchmark.py`) and model source generators (`examples/models/low_poly/`, `examples/models/high_poly/`)
+- `examples/` — Runnable Python API examples (`01_quickstart_blueprint.py`..`04_benchmark.py`) and model source generators (`examples/low_poly/`, `examples/high_poly/`)
 - `assets/` — Curated visual showcase (`low_poly/`, `high_poly/`) with `preview_*.png` and per-asset `README.md` (**no `.3mf` files tracked in Git**)
 - `scripts/` — `build_assets.py` (local `.3mf` builder) and `benchmark_renderers.py`
 - `docs/` — `api_integration.md`, `cpu_renderers_concepts.md`, `project_spec.md`, `backlog/`, `prompts/`

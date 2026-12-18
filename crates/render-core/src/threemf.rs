@@ -160,13 +160,16 @@ impl<R: BufRead> BufRead for EventBoundedBufRead<R> {
     }
 }
 
+const PROP_NONE: u32 = u32::MAX;
+
+/// Compact 20-byte per-triangle property reference (`PROP_NONE` = unset).
 #[derive(Clone, Copy)]
 struct TriPropRef {
-    tri_idx: usize,
-    pid: Option<u32>,
+    tri_idx: u32,
+    pid: u32,
     p1: u32,
-    p2: Option<u32>,
-    p3: Option<u32>,
+    p2: u32,
+    p3: u32,
 }
 
 #[derive(Default)]
@@ -378,7 +381,11 @@ fn resolve_object_colors(
     let mut tri_colors = vec![0u32; obj.triangles.len()];
     let mut any_tri_color = false;
     for tp in &obj.tri_props {
-        let Some(pid) = tp.pid.or(obj.pid) else {
+        let pid = if tp.pid != PROP_NONE {
+            tp.pid
+        } else if let Some(obj_pid) = obj.pid {
+            obj_pid
+        } else {
             continue;
         };
         let Some(palette) = color_groups.get(&pid) else {
@@ -387,19 +394,29 @@ fn resolve_object_colors(
         let Some(c1) = palette.get(tp.p1 as usize).copied() else {
             continue;
         };
-        let rgb = match (
-            tp.p2.and_then(|i| palette.get(i as usize).copied()),
-            tp.p3.and_then(|i| palette.get(i as usize).copied()),
-        ) {
-            (Some(c2), Some(c3)) if c2 != c1 || c3 != c1 => [
+        // Per 3MF Core Spec §4.2.1.2, omitted p2/p3 default to p1.
+        let c2 = if tp.p2 != PROP_NONE {
+            palette.get(tp.p2 as usize).copied().unwrap_or(c1)
+        } else {
+            c1
+        };
+        let c3 = if tp.p3 != PROP_NONE {
+            palette.get(tp.p3 as usize).copied().unwrap_or(c1)
+        } else {
+            c1
+        };
+        let rgb = if c2 != c1 || c3 != c1 {
+            [
                 ((c1[0] as u16 + c2[0] as u16 + c3[0] as u16 + 1) / 3) as u8,
                 ((c1[1] as u16 + c2[1] as u16 + c3[1] as u16 + 1) / 3) as u8,
                 ((c1[2] as u16 + c2[2] as u16 + c3[2] as u16 + 1) / 3) as u8,
-            ],
-            _ => c1,
+            ]
+        } else {
+            c1
         };
-        if tp.tri_idx < tri_colors.len() {
-            tri_colors[tp.tri_idx] = pack_tri_color(rgb);
+        let ti = tp.tri_idx as usize;
+        if ti < tri_colors.len() {
+            tri_colors[ti] = pack_tri_color(rgb);
             any_tri_color = true;
         }
     }
@@ -2188,9 +2205,13 @@ fn parse_triangle_attrs(
             b"pid" => {
                 let v = parse_attr_u32(&attr, "pid")
                     .map_err(|e| format!("{e} on triangle {t_idx} of object '{obj_id}'"))?;
-                if v > 0 && v <= i32::MAX as u32 {
-                    pid = Some(v);
+                if v == 0 || v > i32::MAX as u32 {
+                    return Err(format!(
+                        "Invalid pid='{v}' on triangle {t_idx} of object '{obj_id}' (must be in 1..={})",
+                        i32::MAX
+                    ));
                 }
+                pid = Some(v);
             }
             b"p1" => {
                 p1 = Some(
@@ -2218,13 +2239,20 @@ fn parse_triangle_attrs(
             "Triangle {t_idx} of object '{obj_id}' is missing required v1/v2/v3 attribute"
         ));
     };
-    let prop_ref = p1.map(|p1_val| TriPropRef {
-        tri_idx: t_idx,
-        pid,
-        p1: p1_val,
-        p2,
-        p3,
-    });
+    let prop_ref = match p1 {
+        Some(p1_val) => {
+            let tri_u32 = u32::try_from(t_idx)
+                .map_err(|_| format!("Triangle index {t_idx} exceeds u32::MAX"))?;
+            Some(TriPropRef {
+                tri_idx: tri_u32,
+                pid: pid.unwrap_or(PROP_NONE),
+                p1: p1_val,
+                p2: p2.unwrap_or(PROP_NONE),
+                p3: p3.unwrap_or(PROP_NONE),
+            })
+        }
+        None => None,
+    };
     Ok(([a, b, c], prop_ref))
 }
 

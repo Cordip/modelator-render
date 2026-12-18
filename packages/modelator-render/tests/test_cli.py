@@ -276,3 +276,95 @@ def test_cli_light_clip_and_embedded_colors(tmp_path: Path, capsys: pytest.Captu
     capsys.readouterr()
     assert cli_main(["blueprint", str(colored_3mf), "--out", str(bp_cut), "--clip", "bad_spec"]) == 2
     capsys.readouterr()
+
+    # #7: Invalid --light / --clip / --fov values and NaN must exit with code 2 (usage error).
+    for bad_argv in (
+        ["blueprint", str(colored_3mf), "--out", str(bp_cut), "--light", "nonexistent"],
+        ["blueprint", str(colored_3mf), "--out", str(bp_cut), "--light", "0,0,0"],
+        ["blueprint", str(colored_3mf), "--out", str(bp_cut), "--clip", "x:nan"],
+        ["blueprint", str(colored_3mf), "--out", str(bp_cut), "--clip", "0,0,0,5"],
+        ["camera", str(colored_3mf), "--out", str(cam_out), "--mode", "orbit", "--fov", "200"],
+    ):
+        assert cli_main(bad_argv) == 2, f"Expected exit 2 for {bad_argv}"
+        capsys.readouterr()
+
+    # #3: --base-color on a multi-part UNCOLORED .3mf must override auto color_by_part.
+    uncolored_3mf = tmp_path / "uncolored_multi.3mf"
+    mr.Scene.from_parts(
+        [
+            {"id": "a", "vertices": v1, "triangles": t1},
+            {"id": "b", "vertices": v2, "triangles": t2},
+        ]
+    ).save_3mf(uncolored_3mf)
+    vdir_bc = tmp_path / "bc_views"
+    assert (
+        cli_main(
+            [
+                "views",
+                str(uncolored_3mf),
+                "--out",
+                str(vdir_bc),
+                "--views",
+                "front",
+                "--width",
+                "96",
+                "--height",
+                "96",
+                "--ssaa",
+                "1",
+                "--no-cavity",
+                "--base-color",
+                "20,40,220",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    # Both parts must be blue (not PART_PALETTE blue + terracotta).
+    import struct
+    import zlib
+
+    raw_png = (vdir_bc / "front.png").read_bytes()
+    pos = 8
+    idat = bytearray()
+    w = h = 0
+    while pos < len(raw_png):
+        ln = struct.unpack(">I", raw_png[pos : pos + 4])[0]
+        tag = raw_png[pos + 4 : pos + 8]
+        data = raw_png[pos + 8 : pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR":
+            w, h = struct.unpack(">II", data[:8])
+        elif tag == b"IDAT":
+            idat.extend(data)
+    raw_scan = zlib.decompress(bytes(idat))
+    stride = w * 3
+    # Decode row y=48 (filter 0 or 1)
+    rows_rgb: list[bytes] = []
+    prev = bytes(stride)
+    for y in range(h):
+        off = y * (stride + 1)
+        ftype = raw_scan[off]
+        cur = bytearray(raw_scan[off + 1 : off + 1 + stride])
+        if ftype == 1:
+            for i in range(3, stride):
+                cur[i] = (cur[i] + cur[i - 3]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        prev = bytes(cur)
+        rows_rgb.append(prev)
+    mid_row = rows_rgb[48]
+    rr, rg, rb = mid_row[70 * 3 : 70 * 3 + 3]
+    assert rb > rr + 60 and rb > rg + 40, f"Right part ignored --base-color, got {(rr, rg, rb)}"
+
+    # #13: inspect with >20 parts reports help[3]: accurately.
+    many_3mf = tmp_path / "many_parts.3mf"
+    parts_25 = []
+    for i in range(25):
+        vx, tx = mr.models.make_box(i * 5.0, i * 5.0 + 2.0, 0, 2, 0, 2)
+        parts_25.append({"id": f"part_{i:02d}", "vertices": vx, "triangles": tx})
+    mr.Scene.from_parts(parts_25).save_3mf(many_3mf)
+    assert cli_main(["inspect", str(many_3mf)]) == 0
+    out_many = capsys.readouterr().out
+    assert "help[3]:" in out_many

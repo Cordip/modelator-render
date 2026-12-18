@@ -11,6 +11,7 @@ Output protocol:
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import sys
@@ -191,13 +192,20 @@ def _parse_vec3_flag(val: str, flag: str, cmd: str) -> tuple[float, float, float
             cmd=cmd,
         )
     try:
-        return (float(parts[0]), float(parts[1]), float(parts[2]))
+        vec = (float(parts[0]), float(parts[1]), float(parts[2]))
     except ValueError as exc:
         raise CliUsageError(
             f"{flag} contains non-numeric coordinate in {val!r}",
             help_hint=f"Example: {flag} 0,0,50",
             cmd=cmd,
         ) from exc
+    if not all(math.isfinite(x) for x in vec):
+        raise CliUsageError(
+            f"{flag} coordinates must be finite numbers, got {val!r}",
+            help_hint=f"Example: {flag} 0,0,50",
+            cmd=cmd,
+        )
+    return vec
 
 
 def _parse_rgb_flag(val: str, flag: str, cmd: str) -> tuple[int, int, int]:
@@ -234,9 +242,12 @@ def _parse_int_flag(val: str, flag: str, cmd: str) -> int:
 
 def _parse_float_flag(val: str, flag: str, cmd: str) -> float:
     try:
-        return float(val)
+        f = float(val)
     except ValueError as exc:
         raise CliUsageError(f"{flag} expects a float, got {val!r}", cmd=cmd) from exc
+    if not math.isfinite(f):
+        raise CliUsageError(f"{flag} must be a finite float, got {val!r}", cmd=cmd)
+    return f
 
 
 def _parse_flags(
@@ -343,14 +354,28 @@ def _parse_light_flag(vals: dict[str, str], bools: set[str], cmd: str) -> Light 
     raw = vals["--light"].strip()
     if "," in raw:
         key_dir = _parse_vec3_flag(raw, "--light", cmd)
-        return Light.custom(key_dir=key_dir, world_space=world_space)
+        try:
+            return Light.custom(key_dir=key_dir, world_space=world_space)
+        except ValueError as exc:
+            raise CliUsageError(
+                str(exc),
+                help_hint="Example: --light 1,-1,2",
+                cmd=cmd,
+            ) from exc
     if world_space:
         raise CliUsageError(
             "--light-world only applies to vector --light <x,y,z>, not named presets",
             help_hint="Use --light 1,-1,2 --light-world or drop --light-world for presets",
             cmd=cmd,
         )
-    return Light.preset(raw)
+    try:
+        return Light.preset(raw)
+    except ValueError as exc:
+        raise CliUsageError(
+            str(exc),
+            help_hint="Valid presets: cad, top, front, dramatic, flat",
+            cmd=cmd,
+        ) from exc
 
 
 def _parse_clip_flag(vals: dict[str, str], cmd: str) -> ClipPlane | None:
@@ -392,7 +417,10 @@ def _parse_clip_flag(vals: dict[str, str], cmd: str) -> ClipPlane | None:
                     help_hint="Example: --clip y:0:flip",
                     cmd=cmd,
                 )
-        return ClipPlane.axis(axis, offset=offset, flip=flip, section_tint=tint)
+        try:
+            return ClipPlane.axis(axis, offset=offset, flip=flip, section_tint=tint)
+        except ValueError as exc:
+            raise CliUsageError(str(exc), help_hint="Example: --clip x:0", cmd=cmd) from exc
     nums = [p.strip() for p in raw.split(",")]
     if len(nums) != 4:
         raise CliUsageError(
@@ -408,10 +436,25 @@ def _parse_clip_flag(vals: dict[str, str], cmd: str) -> ClipPlane | None:
             help_hint="Example: --clip 1,0,0,10",
             cmd=cmd,
         ) from exc
-    return ClipPlane.plane((nx, ny, nz), offset=off, section_tint=tint)
+    if not all(math.isfinite(x) for x in (nx, ny, nz, off)):
+        raise CliUsageError(
+            f"--clip values must be finite numbers, got {raw!r}",
+            help_hint="Example: --clip 1,0,0,10",
+            cmd=cmd,
+        )
+    try:
+        return ClipPlane.plane((nx, ny, nz), offset=off, section_tint=tint)
+    except ValueError as exc:
+        raise CliUsageError(str(exc), help_hint="Example: --clip 1,0,0,10", cmd=cmd) from exc
 
 
-def _resolve_color_by_part(scene: Scene, bools: set[str], cmd: str) -> bool:
+def _resolve_color_by_part(
+    scene: Scene,
+    bools: set[str],
+    cmd: str,
+    *,
+    has_base_color: bool = False,
+) -> bool:
     if "--color-by-part" in bools and "--no-color-by-part" in bools:
         raise CliUsageError(
             "cannot pass both --color-by-part and --no-color-by-part",
@@ -421,7 +464,7 @@ def _resolve_color_by_part(scene: Scene, bools: set[str], cmd: str) -> bool:
         return True
     if "--no-color-by-part" in bools:
         return False
-    if scene.has_embedded_colors:
+    if has_base_color or scene.has_embedded_colors:
         return False
     return scene.part_count > 1
 
@@ -521,11 +564,14 @@ def _cmd_inspect(raw_args: list[str]) -> int:
             lines.append(f"z_fighting_bounds_min: {_fmt_vec3(cmin)}")
             lines.append(f"z_fighting_bounds_max: {_fmt_vec3(cmax)}")
 
-    lines.append("help[2]:")
-    lines.append(f"  modelator-render blueprint {path} --out blueprint.png")
-    lines.append(f"  modelator-render views {path} --out renders/ --views front,right,top,iso")
+    help_lines = [
+        f"  modelator-render blueprint {path} --out blueprint.png",
+        f"  modelator-render views {path} --out renders/ --views front,right,top,iso",
+    ]
     if len(names) > max_names:
-        lines.append(f"  modelator-render inspect {path} --full")
+        help_lines.append(f"  modelator-render inspect {path} --full")
+    lines.append(f"help[{len(help_lines)}]:")
+    lines.extend(help_lines)
     print("\n".join(lines))
     return 0
 
@@ -583,7 +629,7 @@ def _cmd_blueprint(raw_args: list[str]) -> int:
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
-    color_by_part = _resolve_color_by_part(scene, bools, "blueprint")
+    color_by_part = _resolve_color_by_part(scene, bools, "blueprint", has_base_color=bc is not None)
     png = scene.render_blueprint(
         panel_width=pw,
         panel_height=ph,
@@ -680,7 +726,7 @@ def _cmd_views(raw_args: list[str]) -> int:
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
-    color_by_part = _resolve_color_by_part(scene, bools, "views")
+    color_by_part = _resolve_color_by_part(scene, bools, "views", has_base_color=bc is not None)
     saved = scene.save_views(
         out_dir,
         prefix=prefix,
@@ -786,80 +832,99 @@ def _cmd_camera(raw_args: list[str]) -> int:
         proj = "orthographic" if mode == "preset" else "perspective"
 
     fov = _parse_float_flag(vals.get("--fov", "45.0"), "--fov", "camera")
-    near = _parse_float_flag(vals.get("--near", "0.0"), "--near", "camera")
-
-    if mode == "orbit":
-        az = _parse_float_flag(vals.get("--az", "35.0"), "--az", "camera")
-        el = _parse_float_flag(vals.get("--el", "25.0"), "--el", "camera")
-        target = _parse_vec3_flag(vals["--target"], "--target", "camera") if "--target" in vals else None
-        up = _parse_vec3_flag(vals["--up"], "--up", "camera") if "--up" in vals else None
-        dist = _parse_float_flag(vals["--distance"], "--distance", "camera") if "--distance" in vals else None
-        zoom = _parse_float_flag(vals.get("--zoom", "1.0"), "--zoom", "camera")
-        cam = Camera.orbit(
-            az,
-            el,
-            target=target,
-            distance=dist,
-            up=up,
-            projection=proj,  # type: ignore[arg-type]
-            fov_deg=fov,
-            zoom=zoom,
-            near=near,
-        )
-    elif mode == "look-at":
-        if "--pos" not in vals:
-            raise CliUsageError(
-                "--pos <x,y,z> is required when --mode look-at",
-                help_hint=f"modelator-render camera {path} --out view.png --mode look-at --pos 120,-160,90 --target 0,0,50",
-                cmd="camera",
-            )
-        cpos = _parse_vec3_flag(vals["--pos"], "--pos", "camera")
-        target = _parse_vec3_flag(vals["--target"], "--target", "camera") if "--target" in vals else None
-        up = _parse_vec3_flag(vals["--up"], "--up", "camera") if "--up" in vals else (0.0, 0.0, 1.0)
-        ohe = (
-            _parse_float_flag(vals["--ortho-half-extent"], "--ortho-half-extent", "camera")
-            if "--ortho-half-extent" in vals
-            else None
-        )
-        cam = Camera.look_at(
-            cpos,
-            target,
-            up=up,
-            projection=proj,  # type: ignore[arg-type]
-            fov_deg=fov,
-            ortho_half_extent=ohe,
-            near=near,
-        )
-    elif mode == "focus-box":
-        if "--box-min" not in vals or "--box-max" not in vals:
-            raise CliUsageError(
-                "--box-min <x,y,z> and --box-max <x,y,z> are required when --mode focus-box",
-                help_hint=f"modelator-render camera {path} --out joint.png --mode focus-box --box-min -20,-20,80 --box-max 20,20,120",
-                cmd="camera",
-            )
-        bmin = _parse_vec3_flag(vals["--box-min"], "--box-min", "camera")
-        bmax = _parse_vec3_flag(vals["--box-max"], "--box-max", "camera")
-        az = _parse_float_flag(vals.get("--az", "35.0"), "--az", "camera")
-        el = _parse_float_flag(vals.get("--el", "25.0"), "--el", "camera")
-        bpad = _parse_float_flag(vals.get("--box-padding", "0.35"), "--box-padding", "camera")
-        cam = Camera.focus_box(
-            bmin,
-            bmax,
-            azimuth_deg=az,
-            elevation_deg=el,
-            projection=proj,  # type: ignore[arg-type]
-            fov_deg=fov,
-            padding=bpad,
-        )
-    elif mode == "preset":
-        pname = vals.get("--preset", "iso")
-        zoom = _parse_float_flag(vals.get("--zoom", "1.0"), "--zoom", "camera")
-        cam = Camera.preset(pname, zoom=zoom)
-    else:
+    if not (0.0 < fov < 180.0):
         raise CliUsageError(
-            f"unknown --mode {mode!r}; expected orbit, look-at, focus-box, or preset",
+            f"--fov must be strictly between 0 and 180 degrees, got {fov}",
+            help_hint="Example: --fov 45",
             cmd="camera",
         )
+    near = _parse_float_flag(vals.get("--near", "0.0"), "--near", "camera")
+    if near < 0.0:
+        raise CliUsageError(
+            f"--near must be >= 0 (0 = adaptive), got {near}",
+            help_hint="Example: --near 0",
+            cmd="camera",
+        )
+
+    try:
+        if mode == "orbit":
+            az = _parse_float_flag(vals.get("--az", "35.0"), "--az", "camera")
+            el = _parse_float_flag(vals.get("--el", "25.0"), "--el", "camera")
+            target = _parse_vec3_flag(vals["--target"], "--target", "camera") if "--target" in vals else None
+            up = _parse_vec3_flag(vals["--up"], "--up", "camera") if "--up" in vals else None
+            dist = (
+                _parse_float_flag(vals["--distance"], "--distance", "camera")
+                if "--distance" in vals
+                else None
+            )
+            zoom = _parse_float_flag(vals.get("--zoom", "1.0"), "--zoom", "camera")
+            cam = Camera.orbit(
+                az,
+                el,
+                target=target,
+                distance=dist,
+                up=up,
+                projection=proj,  # type: ignore[arg-type]
+                fov_deg=fov,
+                zoom=zoom,
+                near=near,
+            )
+        elif mode == "look-at":
+            if "--pos" not in vals:
+                raise CliUsageError(
+                    "--pos <x,y,z> is required when --mode look-at",
+                    help_hint=f"modelator-render camera {path} --out view.png --mode look-at --pos 120,-160,90 --target 0,0,50",
+                    cmd="camera",
+                )
+            cpos = _parse_vec3_flag(vals["--pos"], "--pos", "camera")
+            target = _parse_vec3_flag(vals["--target"], "--target", "camera") if "--target" in vals else None
+            up = _parse_vec3_flag(vals["--up"], "--up", "camera") if "--up" in vals else (0.0, 0.0, 1.0)
+            ohe = (
+                _parse_float_flag(vals["--ortho-half-extent"], "--ortho-half-extent", "camera")
+                if "--ortho-half-extent" in vals
+                else None
+            )
+            cam = Camera.look_at(
+                cpos,
+                target,
+                up=up,
+                projection=proj,  # type: ignore[arg-type]
+                fov_deg=fov,
+                ortho_half_extent=ohe,
+                near=near,
+            )
+        elif mode == "focus-box":
+            if "--box-min" not in vals or "--box-max" not in vals:
+                raise CliUsageError(
+                    "--box-min <x,y,z> and --box-max <x,y,z> are required when --mode focus-box",
+                    help_hint=f"modelator-render camera {path} --out joint.png --mode focus-box --box-min -20,-20,80 --box-max 20,20,120",
+                    cmd="camera",
+                )
+            bmin = _parse_vec3_flag(vals["--box-min"], "--box-min", "camera")
+            bmax = _parse_vec3_flag(vals["--box-max"], "--box-max", "camera")
+            az = _parse_float_flag(vals.get("--az", "35.0"), "--az", "camera")
+            el = _parse_float_flag(vals.get("--el", "25.0"), "--el", "camera")
+            bpad = _parse_float_flag(vals.get("--box-padding", "0.35"), "--box-padding", "camera")
+            cam = Camera.focus_box(
+                bmin,
+                bmax,
+                azimuth_deg=az,
+                elevation_deg=el,
+                projection=proj,  # type: ignore[arg-type]
+                fov_deg=fov,
+                padding=bpad,
+            )
+        elif mode == "preset":
+            pname = vals.get("--preset", "iso")
+            zoom = _parse_float_flag(vals.get("--zoom", "1.0"), "--zoom", "camera")
+            cam = Camera.preset(pname, zoom=zoom)
+        else:
+            raise CliUsageError(
+                f"unknown --mode {mode!r}; expected orbit, look-at, focus-box, or preset",
+                cmd="camera",
+            )
+    except ValueError as exc:
+        raise CliUsageError(str(exc), cmd="camera") from exc
 
     w = _parse_int_flag(vals.get("--width", "800"), "--width", "camera")
     h = _parse_int_flag(vals.get("--height", "800"), "--height", "camera")
@@ -873,7 +938,7 @@ def _cmd_camera(raw_args: list[str]) -> int:
 
     t0 = time.perf_counter()
     scene = Scene.from_3mf(path)
-    color_by_part = _resolve_color_by_part(scene, bools, "camera")
+    color_by_part = _resolve_color_by_part(scene, bools, "camera", has_base_color=bc is not None)
     png = scene.render_camera(
         cam,
         width=w,

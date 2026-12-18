@@ -49,8 +49,10 @@ jobs:
       - name: Sync workspace and build native extension
         run: uv sync
 
-      - name: Verify version synchronization
+      - name: Verify version synchronization and license copies
         run: |
+          cmp -s LICENSE-MIT packages/modelator-render/LICENSE-MIT
+          cmp -s LICENSE-APACHE packages/modelator-render/LICENSE-APACHE
           uv run --no-sync python -c "
           import tomllib, modelator_render as mr
           root_v = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']
