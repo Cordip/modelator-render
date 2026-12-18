@@ -10,14 +10,47 @@
 
 Все модели ниже отрендерены из одних и тех же `.3mf`-файлов с **абсолютно идентичной ортографической камеры и палитры деталей** (768×768). Слева — студийный рендер **Blender 5.3 (Cycles CPU, 3-точечный свет + OpenImageDenoise)**, справа — встроенный CPU-рендерер **`modelator_render` (Rust, свет верх-лево + Blinn-Phong/rim + умные тени CAD Cavity + SSAA 4×4)** без запуска Blender и внешних графических зависимостей.
 
-| Модель | Blender 5.3 (Cycles CPU) | `modelator_render` (Rust CPU) |
-| :--- | :---: | :---: |
-| **Мануальный кинообъектив** ([`cinema_prime_lens`](assets/high_poly/cinema_prime_lens/))<br>Кинооптика · `98 × 85 × 81 мм` · 6 деталей · 318 624 tris | <img src="assets/high_poly/cinema_prime_lens/preview_blender.png" width="320" alt="Cinema Prime Lens — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — студийные тени и AO</sub> | <img src="assets/high_poly/cinema_prime_lens/preview_modelator.png" width="320" alt="Cinema Prime Lens — modelator_render"><br><sub>modelator_render — зубья, бленда, блик и CAD Cavity</sub> |
-| **Промышленная фланцевая задвижка** ([`flanged_gate_valve`](assets/high_poly/flanged_gate_valve/))<br>Энергетика · `220 × 150 × 260 мм` · 6 деталей · 321 022 tris | <img src="assets/high_poly/flanged_gate_valve/preview_blender.png" width="320" alt="Flanged Gate Valve — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — эталонная студийная светотень</sub> | <img src="assets/high_poly/flanged_gate_valve/preview_modelator.png" width="320" alt="Flanged Gate Valve — modelator_render"><br><sub>modelator_render — галтели, сатиновый блик и тени в стыках</sub> |
-| **6-колёсный планетоход** ([`planetary_rover`](assets/high_poly/planetary_rover/))<br>Космос / робототехника · `356 × 246 × 229 мм` · 6 деталей · 294 898 tris | <img src="assets/high_poly/planetary_rover/preview_blender.png" width="320" alt="Planetary Rover — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — студийное освещение</sub> | <img src="assets/high_poly/planetary_rover/preview_modelator.png" width="320" alt="Planetary Rover — modelator_render"><br><sub>modelator_render — контрастная подвеска, протектор и антенна</sub> |
-| **Чугунная струбцина** ([`c_clamp`](assets/high_poly/c_clamp/))<br>Инструмент · `102 × 23 × 150 мм` · 5 деталей · 247 364 tris | <img src="assets/high_poly/c_clamp/preview_blender.png" width="320" alt="C-Clamp — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — литой корпус и резьба</sub> | <img src="assets/high_poly/c_clamp/preview_modelator.png" width="320" alt="C-Clamp — modelator_render"><br><sub>modelator_render — карманы, галтели и витки резьбы</sub> |
-| **Космодесантник-штурмовик** ([`space_trooper`](assets/high_poly/space_trooper/))<br>Настольная миниатюра · `73 × 72 × 110 мм` · 6 деталей · 324 018 tris | <img src="assets/high_poly/space_trooper/preview_blender.png" width="320" alt="Space Trooper — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — силовая броня, винтовка и ранец</sub> | <img src="assets/high_poly/space_trooper/preview_modelator.png" width="320" alt="Space Trooper — modelator_render"><br><sub>modelator_render — читаемые швы, Пикатинни и заклёпки</sub> |
-| **Осадный дредноут-шагоход** ([`siege_dreadnought`](assets/high_poly/siege_dreadnought/))<br>Настольная миниатюра · `138 × 118 × 145 мм` · 7 деталей · 321k / **19.73M tris** | <img src="assets/high_poly/siege_dreadnought/preview_blender.png" width="320" alt="Siege Dreadnought — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — миниган, клешня и тактическая база</sub> | <img src="assets/high_poly/siege_dreadnought/preview_modelator.png" width="320" alt="Siege Dreadnought — modelator_render"><br><sub>modelator_render — также проверен на **19.73M tris** (355 МБ RAM)</sub> |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="28%">Модель</th>
+      <th align="center" width="36%">Blender 5.3 (Cycles CPU)</th>
+      <th align="center" width="36%"><code>modelator_render</code> (Rust CPU)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><strong>Мануальный кинообъектив</strong> (<a href="assets/high_poly/cinema_prime_lens/"><code>cinema_prime_lens</code></a>)<br>Кинооптика · <code>98 × 85 × 81 мм</code><br>6 деталей · 318 624 tris</td>
+      <td align="center"><img src="assets/high_poly/cinema_prime_lens/preview_blender.png" width="260" height="260" alt="Cinema Prime Lens — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — студийные тени и AO</sub></td>
+      <td align="center"><img src="assets/high_poly/cinema_prime_lens/preview_modelator.png" width="260" height="260" alt="Cinema Prime Lens — modelator_render"><br><sub>modelator_render — зубья, бленда, блик и CAD Cavity</sub></td>
+    </tr>
+    <tr>
+      <td align="left"><strong>Промышленная фланцевая задвижка</strong> (<a href="assets/high_poly/flanged_gate_valve/"><code>flanged_gate_valve</code></a>)<br>Энергетика · <code>220 × 150 × 260 мм</code><br>6 деталей · 321 022 tris</td>
+      <td align="center"><img src="assets/high_poly/flanged_gate_valve/preview_blender.png" width="260" height="260" alt="Flanged Gate Valve — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — эталонная студийная светотень</sub></td>
+      <td align="center"><img src="assets/high_poly/flanged_gate_valve/preview_modelator.png" width="260" height="260" alt="Flanged Gate Valve — modelator_render"><br><sub>modelator_render — галтели, сатиновый блик и тени в стыках</sub></td>
+    </tr>
+    <tr>
+      <td align="left"><strong>6-колёсный планетоход</strong> (<a href="assets/high_poly/planetary_rover/"><code>planetary_rover</code></a>)<br>Космос / робототехника · <code>356 × 246 × 229 мм</code><br>6 деталей · 294 898 tris</td>
+      <td align="center"><img src="assets/high_poly/planetary_rover/preview_blender.png" width="260" height="260" alt="Planetary Rover — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — студийное освещение</sub></td>
+      <td align="center"><img src="assets/high_poly/planetary_rover/preview_modelator.png" width="260" height="260" alt="Planetary Rover — modelator_render"><br><sub>modelator_render — контрастная подвеска, протектор и антенна</sub></td>
+    </tr>
+    <tr>
+      <td align="left"><strong>Чугунная струбцина</strong> (<a href="assets/high_poly/c_clamp/"><code>c_clamp</code></a>)<br>Инструмент · <code>102 × 23 × 150 мм</code><br>5 деталей · 247 364 tris</td>
+      <td align="center"><img src="assets/high_poly/c_clamp/preview_blender.png" width="260" height="260" alt="C-Clamp — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — литой корпус и резьба</sub></td>
+      <td align="center"><img src="assets/high_poly/c_clamp/preview_modelator.png" width="260" height="260" alt="C-Clamp — modelator_render"><br><sub>modelator_render — карманы, галтели и витки резьбы</sub></td>
+    </tr>
+    <tr>
+      <td align="left"><strong>Космодесантник-штурмовик</strong> (<a href="assets/high_poly/space_trooper/"><code>space_trooper</code></a>)<br>Настольная миниатюра · <code>73 × 72 × 110 мм</code><br>6 деталей · 324 018 tris</td>
+      <td align="center"><img src="assets/high_poly/space_trooper/preview_blender.png" width="260" height="260" alt="Space Trooper — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — силовая броня, винтовка и ранец</sub></td>
+      <td align="center"><img src="assets/high_poly/space_trooper/preview_modelator.png" width="260" height="260" alt="Space Trooper — modelator_render"><br><sub>modelator_render — читаемые швы, Пикатинни и заклёпки</sub></td>
+    </tr>
+    <tr>
+      <td align="left"><strong>Осадный дредноут-шагоход</strong> (<a href="assets/high_poly/siege_dreadnought/"><code>siege_dreadnought</code></a>)<br>Настольная миниатюра · <code>138 × 118 × 145 мм</code><br>7 деталей · 321k / <strong>19.73M tris</strong></td>
+      <td align="center"><img src="assets/high_poly/siege_dreadnought/preview_blender.png" width="260" height="260" alt="Siege Dreadnought — Blender 5.3 Cycles"><br><sub>Blender 5.3 (Cycles) — миниган, клешня и тактическая база</sub></td>
+      <td align="center"><img src="assets/high_poly/siege_dreadnought/preview_modelator.png" width="260" height="260" alt="Siege Dreadnought — modelator_render"><br><sub>modelator_render — также проверен на <strong>19.73M tris</strong> (355 МБ RAM)</sub></td>
+    </tr>
+  </tbody>
+</table>
 
 Полный каталог всех 11 ассетов (разделённых на [`high_poly`](assets/high_poly/) и [`low_poly`](assets/low_poly/), с чертежами 2×2 с CAD-сеткой и крупными планами 19.73M Ultra) см. в [assets/README.md](assets/README.md).
 
