@@ -1,0 +1,14 @@
+[package]
+name = "modelator-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PyO3 Python bindings for modelator-render-core (CPU 3MF & mesh renderer)"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+modelator-render-core = { path = "../../crates/render-core" }
+pyo3 = { version = "0.22", features = ["abi3-py311"] }

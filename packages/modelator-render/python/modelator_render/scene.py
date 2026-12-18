@@ -1,0 +1,448 @@
+"""High-level compiled 3D Scene API for fast, low-memory rendering."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from array import array
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from modelator_render._native import NativeScene
+from modelator_render.camera import BLUEPRINT_VIEWS, Camera
+
+RGB = tuple[int, int, int]
+MeshTuple = tuple[Any, Any]
+PartInput = MeshTuple | Mapping[str, Any]
+
+_NATIVE_ENDIAN_PREFIX = "<" if sys.byteorder == "little" else ">"
+_WRONG_ENDIAN_PREFIX = ">" if sys.byteorder == "little" else "<"
+
+
+def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
+    """Return True if `obj` is a valid C-contiguous native-endian buffer of `expected_type`
+    ('f' for float32, 'I' for uint32). Raises ValueError on mismatched endianness or invalid shape."""
+    if isinstance(obj, array):
+        if obj.typecode != expected_type:
+            return False
+        if len(obj) % 3 != 0:
+            raise ValueError(f"1D {label} array length must be a multiple of 3, got {len(obj)}")
+        return True
+
+    if isinstance(obj, memoryview):
+        fmt = obj.format
+        if fmt.startswith(_WRONG_ENDIAN_PREFIX):
+            raise ValueError(
+                f"Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
+            )
+        norm_fmt = fmt.lstrip("@=<>!")
+        if norm_fmt != expected_type:
+            return False
+        if not obj.c_contiguous:
+            raise ValueError(f"{label} memoryview must be C-contiguous")
+        if obj.ndim == 1:
+            if obj.shape[0] % 3 != 0:
+                raise ValueError(
+                    f"1D {label} buffer length must be a multiple of 3, got {obj.shape[0]}"
+                )
+        elif obj.ndim == 2:
+            if obj.shape[1] != 3:
+                raise ValueError(
+                    f"2D {label} buffer must have shape (N, 3), got {obj.shape}"
+                )
+        else:
+            raise ValueError(f"{label} buffer must be 1D or 2D, got {obj.ndim}D")
+        return True
+
+    # Duck-type numpy.ndarray without requiring numpy as a dependency.
+    dtype = getattr(obj, "dtype", None)
+    flags = getattr(obj, "flags", None)
+    if dtype is not None and flags is not None:
+        bo = getattr(dtype, "byteorder", "=")
+        if bo == _WRONG_ENDIAN_PREFIX:
+            raise ValueError(
+                f"Non-native byte order '{dtype}' is not supported for {label}; convert to native endianness"
+            )
+        expected_name = "float32" if expected_type == "f" else "uint32"
+        if getattr(dtype, "name", str(dtype)) != expected_name:
+            return False
+        if not bool(getattr(flags, "c_contiguous", False)):
+            raise ValueError(f"{label} ndarray must be C-contiguous")
+        shape = getattr(obj, "shape", ())
+        if len(shape) == 1:
+            if shape[0] % 3 != 0:
+                raise ValueError(
+                    f"1D {label} ndarray length must be a multiple of 3, got {shape[0]}"
+                )
+        elif len(shape) == 2:
+            if shape[1] != 3:
+                raise ValueError(
+                    f"2D {label} ndarray must have shape (N, 3), got {shape}"
+                )
+        else:
+            raise ValueError(f"{label} ndarray must be 1D or 2D, got {len(shape)}D")
+        return True
+
+    return False
+
+
+def _validate_views_arg(views: Sequence[str] | None) -> list[str] | None:
+    if views is None:
+        return None
+    if isinstance(views, (str, bytes)):
+        raise TypeError("views must be a sequence of view names (e.g. ['front']), not a string")
+    view_list = list(views)
+    if not view_list:
+        raise ValueError("views cannot be empty")
+    return view_list
+
+
+def _validate_safe_prefix(prefix: str) -> str:
+    if prefix == "":
+        return ""
+    if "/" in prefix or "\\" in prefix or ".." in prefix or Path(prefix).name != prefix:
+        raise ValueError(f"prefix must be a plain filename prefix without path separators: {prefix!r}")
+    return prefix
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _unpack_part(part: PartInput) -> tuple[Any, Any, str | None]:
+    if isinstance(part, Mapping):
+        part_id = part.get("id")
+        name = str(part_id) if part_id is not None else None
+        if "mesh" in part and isinstance(part["mesh"], Mapping):
+            mesh = part["mesh"]
+            return mesh["vertices"], mesh["triangles"], name
+        return part["vertices"], part["triangles"], name
+    if len(part) != 2:
+        raise ValueError("Part tuple must be (vertices, triangles)")
+    return part[0], part[1], None
+
+
+class Scene:
+    """Compiled compact 3D mesh scene stored in Rust memory.
+
+    Load or build a ``Scene`` once, then render any number of orthographic blueprint views,
+    combined drawing sheets with CAD mm grids, or custom free-camera angles without re-parsing geometry.
+    """
+
+    __slots__ = ("_native",)
+
+    def __init__(self, native: NativeScene) -> None:
+        self._native = native
+
+    @classmethod
+    def from_mesh(
+        cls,
+        vertices: Any,
+        triangles: Any,
+        *,
+        part_index: int = 0,
+        name: str | None = None,
+    ) -> Scene:
+        """Create a scene from ``(vertices, triangles)``.
+
+        Accepts either standard Python sequences (``list[list[float]]`` / ``list[list[int]]``)
+        or 1D ``(3*N,)`` / 2D ``(N, 3)`` C-contiguous native-endian ``float32`` / ``uint32``
+        buffers (``array.array``, ``memoryview``, or ``numpy.ndarray``).
+        """
+        v_is_buf = _validate_native_buffer(vertices, "f", "vertices")
+        t_is_buf = _validate_native_buffer(triangles, "I", "triangles")
+        if v_is_buf and t_is_buf:
+            return cls(
+                NativeScene.from_buffers(
+                    vertices, triangles, part_index=int(part_index), name=name
+                )
+            )
+        return cls(
+            NativeScene.from_mesh(vertices, triangles, part_index=int(part_index), name=name)
+        )
+
+    @classmethod
+    def from_buffers(
+        cls,
+        vertices_f32: Any,
+        indices_u32: Any,
+        *,
+        part_index: int = 0,
+        name: str | None = None,
+    ) -> Scene:
+        """Direct ingestion from C-contiguous native-endian ``float32`` vertices and ``uint32`` indices."""
+        if not _validate_native_buffer(vertices_f32, "f", "vertices"):
+            raise ValueError("vertices_f32 must be a C-contiguous native-endian float32 buffer")
+        if not _validate_native_buffer(indices_u32, "I", "triangles"):
+            raise ValueError("indices_u32 must be a C-contiguous native-endian uint32 buffer")
+        return cls(
+            NativeScene.from_buffers(
+                vertices_f32, indices_u32, part_index=int(part_index), name=name
+            )
+        )
+
+    @classmethod
+    def from_parts(cls, parts: Sequence[PartInput]) -> Scene:
+        """Create a multi-part scene from ``[(vertices, triangles), ...]`` or spec ``Part`` dicts."""
+        if not parts:
+            raise ValueError("parts cannot be empty")
+        unpacked: list[tuple[Any, Any]] = []
+        names: list[str | None] = []
+        for p in parts:
+            v, t, name = _unpack_part(p)
+            unpacked.append((v, t))
+            names.append(name)
+        return cls(NativeScene.from_parts(unpacked, names=names))
+
+    @classmethod
+    def from_3mf(cls, path: str | Path) -> Scene:
+        """Stream-parse a ``.3mf`` file from disk directly into compact Rust memory."""
+        return cls(NativeScene.from_3mf(str(path)))
+
+    @classmethod
+    def from_3mf_bytes(cls, data: bytes | bytearray | memoryview) -> Scene:
+        """Stream-parse a ``.3mf`` ZIP archive directly from in-memory bytes."""
+        return cls(NativeScene.from_3mf_bytes(bytes(data)))
+
+    def to_3mf_bytes(self, *, verify: bool = True) -> bytes:
+        """Export this scene as a valid ``.3mf`` archive (millimeters, Z-up).
+
+        When ``verify=True`` (default), re-opens the exported archive and checks that
+        triangle count and bounding box match (raises ``ValueError('EXPORT_FAILED: ...')`` on mismatch).
+        """
+        return self._native.to_3mf_bytes(verify=verify)
+
+    def save_3mf(self, path: str | Path, *, verify: bool = True) -> Path:
+        """Atomically save this scene as a ``.3mf`` file on disk (preserves previous file on failure)."""
+        return _atomic_write_bytes(Path(path), self.to_3mf_bytes(verify=verify))
+
+    @property
+    def vertex_count(self) -> int:
+        return self._native.vertex_count
+
+    @property
+    def triangle_count(self) -> int:
+        return self._native.triangle_count
+
+    @property
+    def part_count(self) -> int:
+        return self._native.part_count
+
+    @property
+    def part_names(self) -> list[str | None]:
+        """Optional part IDs/names preserved from ``Part`` dicts or 3MF ``<object name=...>``."""
+        return self._native.part_names
+
+    @property
+    def memory_bytes(self) -> int:
+        """Exact heap memory held by the compiled Rust mesh (bytes)."""
+        return self._native.memory_bytes
+
+    @property
+    def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        return self._native.bounds
+
+    @property
+    def center(self) -> tuple[float, float, float]:
+        return self._native.center
+
+    @property
+    def extents(self) -> tuple[float, float, float]:
+        return self._native.extents
+
+    def detect_z_fighting(
+        self,
+        *,
+        plane_tol: float = 0.15,
+        angle_deg: float = 12.0,
+        include_same_part: bool = False,
+    ) -> dict[str, Any]:
+        """Detect near-coplanar overlapping triangles (potential Z-fighting) across parts.
+
+        Returns a dict with ``has_z_fighting``, ``conflict_pairs``, ``part_pairs``, and ``bounds``.
+        """
+        return self._native.detect_z_fighting(
+            plane_tol=float(plane_tol),
+            angle_deg=float(angle_deg),
+            include_same_part=bool(include_same_part),
+        )
+
+    def render_views(
+        self,
+        views: Sequence[str] | None = BLUEPRINT_VIEWS,
+        *,
+        width: int = 512,
+        height: int = 512,
+        padding: float = 0.15,
+        ssaa: bool | int = True,
+        color_by_part: bool = False,
+        backface_culling: bool = False,
+        show_grid: bool = False,
+        cavity: bool = True,
+        background: RGB | None = None,
+        base_color: RGB | None = None,
+    ) -> dict[str, bytes]:
+        """Render orthographic views (default: ``front``, ``right``, ``top``) in one shared scale.
+
+        Axis-aligned views share an exact common scale; ``iso``/``iso_back`` auto-fit all 8 AABB corners.
+        Set ``show_grid=True`` to draw a pale millimeter coordinate grid + edge rulers behind the model.
+        """
+        view_list = _validate_views_arg(views)
+        return self._native.render_views(
+            views=view_list,
+            width=width,
+            height=height,
+            padding=padding,
+            ssaa=ssaa,
+            color_by_part=color_by_part,
+            backface_culling=backface_culling,
+            show_grid=show_grid,
+            cavity=cavity,
+            background=background,
+            base_color=base_color,
+        )
+
+    def render_camera(
+        self,
+        camera: Camera,
+        *,
+        width: int = 512,
+        height: int = 512,
+        padding: float = 0.15,
+        ssaa: bool | int = True,
+        color_by_part: bool = False,
+        backface_culling: bool = False,
+        show_grid: bool = False,
+        cavity: bool = True,
+        background: RGB | None = None,
+        base_color: RGB | None = None,
+    ) -> bytes:
+        """Render a single PNG from an arbitrary free :class:`Camera`."""
+        return self._native.render_camera(
+            camera._native,
+            width=width,
+            height=height,
+            padding=padding,
+            ssaa=ssaa,
+            color_by_part=color_by_part,
+            backface_culling=backface_culling,
+            show_grid=show_grid,
+            cavity=cavity,
+            background=background,
+            base_color=base_color,
+        )
+
+    def render_cameras(
+        self,
+        cameras: Mapping[str, Camera],
+        *,
+        width: int = 512,
+        height: int = 512,
+        padding: float = 0.15,
+        ssaa: bool | int = True,
+        color_by_part: bool = False,
+        backface_culling: bool = False,
+        show_grid: bool = False,
+        cavity: bool = True,
+        background: RGB | None = None,
+        base_color: RGB | None = None,
+    ) -> dict[str, bytes]:
+        """Render multiple named free cameras in parallel in a single Rust call (preserving order)."""
+        if not cameras:
+            raise ValueError("cameras cannot be empty")
+        native_list = [(name, cam._native) for name, cam in cameras.items()]
+        return self._native.render_cameras(
+            native_list,
+            width=width,
+            height=height,
+            padding=padding,
+            ssaa=ssaa,
+            color_by_part=color_by_part,
+            backface_culling=backface_culling,
+            show_grid=show_grid,
+            cavity=cavity,
+            background=background,
+            base_color=base_color,
+        )
+
+    def render_blueprint(
+        self,
+        views: Sequence[str] = ("front", "right", "top", "iso"),
+        *,
+        panel_width: int = 512,
+        panel_height: int = 512,
+        padding: float = 0.15,
+        ssaa: bool | int = True,
+        color_by_part: bool = True,
+        show_labels: bool = True,
+        show_grid: bool = True,
+        backface_culling: bool = False,
+        cavity: bool = True,
+        background: RGB | None = None,
+        base_color: RGB | None = None,
+    ) -> bytes:
+        """Render a combined 2x2 engineering drawing PNG (Front | Right / Top | Iso).
+
+        Includes pale CAD millimeter grid + edge coordinate rulers behind the three orthographic
+        panels by default (``show_grid=True``).
+        """
+        view_list = _validate_views_arg(views)
+        return self._native.render_blueprint(
+            views=view_list,
+            panel_width=panel_width,
+            panel_height=panel_height,
+            padding=padding,
+            ssaa=ssaa,
+            color_by_part=color_by_part,
+            show_labels=show_labels,
+            show_grid=show_grid,
+            backface_culling=backface_culling,
+            cavity=cavity,
+            background=background,
+            base_color=base_color,
+        )
+
+    def save_views(
+        self,
+        output_dir: str | Path,
+        *,
+        prefix: str = "",
+        views: Sequence[str] | None = BLUEPRINT_VIEWS,
+        **kwargs: Any,
+    ) -> dict[str, Path]:
+        """Render views and atomically save each as ``<prefix><view>.png`` inside ``output_dir``."""
+        safe_prefix = _validate_safe_prefix(prefix)
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        pngs = self.render_views(views=views, **kwargs)
+        paths: dict[str, Path] = {}
+        for view, data in pngs.items():
+            safe_view = _validate_safe_prefix(view)
+            p = _atomic_write_bytes(out / f"{safe_prefix}{safe_view}.png", data)
+            paths[view] = p
+        return paths
+
+    def save_blueprint(self, path: str | Path, **kwargs: Any) -> Path:
+        """Render a 2x2 engineering blueprint sheet and atomically write it to ``path``."""
+        return _atomic_write_bytes(Path(path), self.render_blueprint(**kwargs))
+
+    def __repr__(self) -> str:
+        ex, ey, ez = self.extents
+        return (
+            f"Scene(verts={self.vertex_count}, tris={self.triangle_count}, "
+            f"parts={self.part_count}, size={ex:.1f}x{ey:.1f}x{ez:.1f}mm, "
+            f"mem={self.memory_bytes / 1024:.1f}KB)"
+        )

@@ -1,0 +1,18 @@
+[package]
+name = "modelator-render-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure Rust CPU 3MF & triangle mesh rasterizer, CAD grid, and Z-fighting detector"
+
+[lib]
+name = "modelator_render_core"
+path = "src/lib.rs"
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.36"
+fdeflate = "0.3"
+crc32fast = "1.4"
+fast-float2 = "0.2"
+fontdue = "0.9"

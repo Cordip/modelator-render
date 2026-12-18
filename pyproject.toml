@@ -1,0 +1,30 @@
+[project]
+name = "modelator"
+version = "0.2.0"
+description = "NSU technological entrepreneurship project: AI-driven 3D modeling & CPU rendering monorepo"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "modelator-render",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+    "packages/*",
+]
+
+[tool.uv.sources]
+modelator-render = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = [
+    "packages/modelator-render/tests",
+]

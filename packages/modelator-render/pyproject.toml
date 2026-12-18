@@ -1,0 +1,41 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "modelator-render"
+dynamic = ["version"]
+description = "Fast, low-memory CPU 3MF & mesh renderer for AI agents (Rust/PyO3)"
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+dependencies = []
+
+[tool.maturin]
+python-source = "python"
+module-name = "modelator_render._native"
+profile = "release"
+features = ["pyo3/extension-module"]
+exclude = [
+    "tests/**/*",
+    "**/__pycache__/**/*",
+]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "README.md" },
+    { file = "src/**/*.rs" },
+    { file = "python/**/*.py" },
+    { file = "python/**/*.pyi" },
+    { file = "python/**/py.typed" },
+    { file = "../../Cargo.lock" },
+    { file = "../../crates/render-core/Cargo.toml" },
+    { file = "../../crates/render-core/src/**/*.rs" },
+    { file = "../../crates/render-core/assets/*" },
+]

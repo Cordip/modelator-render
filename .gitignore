@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.so
+*.pyd
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Rust
+/target/
+
+# Generated demo renders & locally built 3MF models
+out_renders/
+*.3mf
+*.tmp

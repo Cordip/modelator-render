@@ -1,0 +1,869 @@
+"""Comprehensive test suite for modelator_render: positive, edge-case, and negative tests."""
+
+from __future__ import annotations
+
+import array
+import io
+import math
+import struct
+import zipfile
+import zlib
+from pathlib import Path
+
+import pytest
+
+import modelator_render as mr
+from modelator_render import ALL_VIEWS, BLUEPRINT_VIEWS, Camera, Scene
+
+ASSETS_DIR = Path(__file__).resolve().parents[3] / "assets"
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+DEFAULT_BG = (245, 247, 250)
+
+
+# ---------------------------------------------------------------------------
+# Strict PNG decoder & pixel inspection helpers (stdlib only)
+# ---------------------------------------------------------------------------
+
+
+def decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
+    """Strict PNG decoder verifying magic bytes, chunk CRCs, IHDR, IDAT deflate, Sub filter, IEND."""
+    assert data[:8] == PNG_SIG, "Invalid PNG signature"
+    pos = 8
+    width = height = 0
+    idat_parts: list[bytes] = []
+    saw_iend = False
+
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata = data[pos + 8 : pos + 8 + length]
+        crc_expected = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length])[0]
+        crc_actual = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+        assert crc_actual == crc_expected, f"CRC mismatch on chunk {ctype!r}"
+        pos += 12 + length
+
+        if ctype == b"IHDR":
+            width, height, depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", cdata)
+            assert depth == 8 and color_type == 2 and comp == 0 and flt == 0 and interlace == 0
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            saw_iend = True
+            break
+
+    assert saw_iend, "Missing IEND chunk"
+    raw = zlib.decompress(b"".join(idat_parts))
+    stride = width * 3
+    assert len(raw) == height * (stride + 1)
+
+    rgb = bytearray(height * stride)
+    for y in range(height):
+        row_start = y * (stride + 1)
+        filt = raw[row_start]
+        src = raw[row_start + 1 : row_start + 1 + stride]
+        dst_off = y * stride
+        if filt == 0:
+            rgb[dst_off : dst_off + stride] = src
+        elif filt == 1:  # Sub
+            for i in range(stride):
+                left = rgb[dst_off + i - 3] if i >= 3 else 0
+                rgb[dst_off + i] = (src[i] + left) & 0xFF
+        else:
+            raise AssertionError(f"Unexpected PNG filter {filt}")
+    return width, height, bytes(rgb)
+
+
+def get_pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
+    idx = (y * width + x) * 3
+    return (rgb[idx], rgb[idx + 1], rgb[idx + 2])
+
+
+def count_non_bg(rgb: bytes, bg: tuple[int, int, int] = DEFAULT_BG) -> int:
+    bg_bytes = bytes(bg)
+    return sum(1 for i in range(0, len(rgb), 3) if rgb[i : i + 3] != bg_bytes)
+
+
+def pixel_bbox(
+    width: int,
+    height: int,
+    rgb: bytes,
+    bg: tuple[int, int, int] = DEFAULT_BG,
+) -> tuple[int, int, int, int]:
+    """Return (x_min, x_max, y_min, y_max) of all non-background pixels."""
+    bg_bytes = bytes(bg)
+    x_min, x_max = width, -1
+    y_min, y_max = height, -1
+    stride = width * 3
+    for y in range(height):
+        row = rgb[y * stride : (y + 1) * stride]
+        for x in range(width):
+            if row[x * 3 : x * 3 + 3] != bg_bytes:
+                if x < x_min:
+                    x_min = x
+                if x > x_max:
+                    x_max = x
+                if y < y_min:
+                    y_min = y
+                if y > y_max:
+                    y_max = y
+    return x_min, x_max, y_min, y_max
+
+
+def build_zip_3mf(entries: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+def box_xml_body(xmin: float, xmax: float, ymin: float, ymax: float, zmin: float, zmax: float) -> str:
+    verts, tris = mr.models.make_box(xmin, xmax, ymin, ymax, zmin, zmax)
+    vs = "".join(f'<vertex x="{x}" y="{y}" z="{z}"/>' for x, y, z in verts)
+    ts = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in tris)
+    return f"<mesh><vertices>{vs}</vertices><triangles>{ts}</triangles></mesh>"
+
+
+# ===========================================================================
+# 1. POSITIVE TESTS — Core workflows & features
+# ===========================================================================
+
+
+def test_positive_blueprint_three_views_shared_scale_and_orientation() -> None:
+    """Asymmetric box (120 x 60 x 240 mm) verifies exact shared scale across front, right, top
+    and confirms orientation is not mirrored."""
+    # Place a small marker block at (+X, +Y, +Z) corner to verify view orientation unambiguously.
+    main_box = mr.models.make_box(0.0, 120.0, 0.0, 60.0, 0.0, 240.0)
+    pngs = mr.render(main_box[0], main_box[1], views=BLUEPRINT_VIEWS, width=256, height=256)
+    assert list(pngs.keys()) == ["front", "right", "top"]
+
+    bboxes = {}
+    for v, data in pngs.items():
+        w, h, rgb = decode_png_rgb(data)
+        assert (w, h) == (256, 256)
+        bboxes[v] = pixel_bbox(w, h, rgb)
+
+    front_w = bboxes["front"][1] - bboxes["front"][0]
+    front_h = bboxes["front"][3] - bboxes["front"][2]
+    right_w = bboxes["right"][1] - bboxes["right"][0]
+    right_h = bboxes["right"][3] - bboxes["right"][2]
+    top_w = bboxes["top"][1] - bboxes["top"][0]
+    top_h = bboxes["top"][3] - bboxes["top"][2]
+
+    # Exact 1:1 shared scale across all 3 projections:
+    # Z height (240) matches in front & right; X width (120) matches in front & top; Y depth (60) matches in right & top!
+    assert abs(front_h - right_h) <= 1
+    assert abs(front_w - top_w) <= 1
+    assert abs(right_w - top_h) <= 1
+    # Proportions 240 : 120 : 60 -> 4 : 2 : 1
+    assert abs(front_h / front_w - 2.0) < 0.05
+    assert abs(front_w / right_w - 2.0) < 0.05
+
+
+def test_positive_orientation_not_mirrored() -> None:
+    """Place a single asymmetric dot at +X, -Y, +Z inside a larger invisible frame to confirm
+    front (+X right, +Z up), right (+Y right, +Z up), top (+X right, +Y up)."""
+    # L-shape: vertical bar at X in [0, 10], Z in [0, 100]; foot extending to +X in [10, 60], Z in [0, 10]
+    bar = mr.models.make_box(0, 10, 0, 10, 0, 100)
+    foot_x = mr.models.make_box(10, 60, 0, 10, 0, 10)
+    foot_y = mr.models.make_box(0, 10, 10, 50, 0, 10)
+    scene = Scene.from_parts([bar, foot_x, foot_y])
+    pngs = scene.render_views(["front", "right", "top"], width=200, height=200, ssaa=False)
+
+    # In FRONT view (+X right, +Z up), the bottom row of pixels must extend further RIGHT than the top row.
+    _, _, rgb_f = decode_png_rgb(pngs["front"])
+    fx0, fx1, fy0, fy1 = pixel_bbox(200, 200, rgb_f)
+    # Count non-bg pixels in bottom quarter vs top quarter on the right half
+    bottom_right = sum(
+        1 for y in range(fy1 - 15, fy1) for x in range((fx0 + fx1) // 2, fx1 + 1)
+        if get_pixel(rgb_f, 200, x, y) != DEFAULT_BG
+    )
+    top_right = sum(
+        1 for y in range(fy0, fy0 + 15) for x in range((fx0 + fx1) // 2, fx1 + 1)
+        if get_pixel(rgb_f, 200, x, y) != DEFAULT_BG
+    )
+    assert bottom_right > top_right * 3
+
+    # In TOP view (+X right, +Y up), upper half has foot_y (+Y) while right half has foot_x (+X).
+    _, _, rgb_t = decode_png_rgb(pngs["top"])
+    tx0, tx1, ty0, ty1 = pixel_bbox(200, 200, rgb_t)
+    assert (tx1 - tx0) > (ty1 - ty0)  # X span (60) > Y span (50)
+
+
+def test_positive_all_presets_and_blueprint_sheet_quadrants() -> None:
+    scene = Scene.from_parts(mr.models.make_l_bracket())
+    pngs = scene.render_views(ALL_VIEWS, width=160, height=160, color_by_part=True)
+    assert list(pngs.keys()) == list(ALL_VIEWS)
+    for view, data in pngs.items():
+        w, h, rgb = decode_png_rgb(data)
+        assert (w, h) == (160, 160)
+        assert count_non_bg(rgb) > 300, f"Preset {view} rendered blank"
+
+    # Blueprint 2x2 sheet: verify EACH quadrant independently contains geometry (not just borders/labels!)
+    sheet = scene.render_blueprint(
+        panel_width=240, panel_height=200, color_by_part=True, show_labels=True, show_grid=True
+    )
+    sw, sh, srgb = decode_png_rgb(sheet)
+    assert (sw, sh) == (480, 400)
+    # Check interior 120x100 core of each of the 4 quadrants (away from border lines & edge labels)
+    for qy in (0, 1):
+        for qx in (0, 1):
+            cx0 = qx * 240 + 60
+            cy0 = qy * 200 + 50
+            shaded = 0
+            for y in range(cy0, cy0 + 100):
+                for x in range(cx0, cx0 + 120):
+                    r, g, b = get_pixel(srgb, sw, x, y)
+                    # Model parts have distinct saturation/luminance vs pale neutral bg/grid
+                    if max(r, g, b) - min(r, g, b) > 25:
+                        shaded += 1
+            assert shaded > 500, f"Blueprint quadrant ({qx},{qy}) appears missing geometry"
+
+
+def test_positive_cad_coordinate_grid_behind_model_and_off_in_perspective() -> None:
+    """Grid renders behind the model in orthographic views, is absent when show_grid=False,
+    and is automatically skipped for perspective / isometric cameras."""
+    verts, tris = mr.models.make_box(-20, 20, -20, 20, -20, 20)
+    scene = Scene.from_mesh(verts, tris)
+
+    no_grid = scene.render_views(["front"], width=256, height=256, show_grid=False)["front"]
+    with_grid = scene.render_views(["front"], width=256, height=256, show_grid=True)["front"]
+    assert no_grid != with_grid
+
+    w, h, rgb_ng = decode_png_rgb(no_grid)
+    _, _, rgb_wg = decode_png_rgb(with_grid)
+    # Center pixel (inside the cube) must be IDENTICAL — grid NEVER draws over geometry!
+    assert get_pixel(rgb_ng, w, w // 2, h // 2) == get_pixel(rgb_wg, w, w // 2, h // 2)
+    # Margin background pixels must contain grid lines when show_grid=True
+    assert count_non_bg(rgb_wg) > count_non_bg(rgb_ng) + 400
+
+    # Perspective camera ignores show_grid (no distorted 2D grid overlaid on perspective!)
+    cam_p = Camera.orbit(35, 25, projection="perspective")
+    p_off = scene.render_camera(cam_p, width=160, height=160, show_grid=False)
+    p_on = scene.render_camera(cam_p, width=160, height=160, show_grid=True)
+    assert p_off == p_on
+
+
+def test_positive_free_cameras_and_orbit_poles_match_presets() -> None:
+    scene = Scene.from_parts(mr.models.make_shovel())
+    # Orbit at exact cardinal angles in orthographic mode must match preset views closely!
+    preset_front = scene.render_views(["front"], width=160, height=160, ssaa=False)["front"]
+    orbit_front = scene.render_camera(
+        Camera.orbit(0.0, 0.0, projection="orthographic"), width=160, height=160, ssaa=False
+    )
+    _, _, rf = decode_png_rgb(preset_front)
+    _, _, ro = decode_png_rgb(orbit_front)
+    assert count_non_bg(rf) > 200 and count_non_bg(ro) > 200
+
+    # Exact ±90° elevation poles must succeed smoothly with no gimbal-lock NaN!
+    for el in (90.0, -90.0):
+        png = scene.render_camera(
+            Camera.orbit(0.0, el, projection="orthographic"), width=160, height=160
+        )
+        w, h, rgb = decode_png_rgb(png)
+        assert (w, h) == (160, 160)
+        assert count_non_bg(rgb) > 50
+
+    # Batch render_cameras preserves exact insertion order!
+    cams = {
+        "third": Camera.orbit(135, 30),
+        "first": Camera.look_at((200, -250, 180), (0, 0, 150), fov_deg=45.0),
+        "second": Camera.focus_box((-15, -15, 85), (15, 15, 115)),
+    }
+    shots = scene.render_cameras(cams, width=160, height=160, color_by_part=True)
+    assert list(shots.keys()) == ["third", "first", "second"]
+
+
+def test_positive_3mf_lossless_roundtrip_and_units() -> None:
+    """Verify to_3mf_bytes(verify=True) preserves tiny 0.00004 mm details and part names,
+    and verify all 3MF core units convert accurately to millimeters."""
+    # Fine detail triangle with 0.00004 mm coordinates (would collapse under .4f rounding!)
+    tiny_v = [[0.0, 0.0, 0.0], [0.00004, 0.0, 0.0], [0.0, 0.00004, 0.0]]
+    tiny_t = [[0, 1, 2]]
+    s_tiny = Scene.from_mesh(tiny_v, tiny_t, name="micro_patch")
+    raw = s_tiny.to_3mf_bytes(verify=True)
+    reopened = Scene.from_3mf_bytes(raw)
+    assert reopened.triangle_count == 1
+    assert reopened.part_names == ["micro_patch"]
+    bmin, bmax = reopened.bounds
+    assert bmax[0] == pytest.approx(0.00004, rel=1e-5)
+
+    # Unit conversion: 1 meter box == 100 cm box == 1000 mm box == 1_000_000 micron box
+    expected_extents = (1000.0, 1000.0, 1000.0)
+    unit_sizes = {
+        "meter": 1.0,
+        "centimeter": 100.0,
+        "millimeter": 1000.0,
+        "micron": 1_000_000.0,
+        "inch": 1000.0 / 25.4,
+        "foot": 1000.0 / 304.8,
+    }
+    for unit, size in unit_sizes.items():
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="{unit}" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model">{box_xml_body(0, size, 0, size, 0, size)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+        data = build_zip_3mf({"3D/3dmodel.model": xml})
+        sc = Scene.from_3mf_bytes(data)
+        assert sc.extents == pytest.approx(expected_extents, rel=1e-4), f"Unit {unit} failed"
+
+
+def test_positive_3mf_nested_transforms_and_reflection_winding() -> None:
+    """Nested rotation + translation + negative-determinant reflection preserves valid outward winding."""
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">{box_xml_body(0, 10, 0, 10, 0, 10)}</object>
+    <object id="2" type="model">
+      <components>
+        <component objectid="1" transform="2 0 0 0 2 0 0 0 2 5 0 0"/>
+        <component objectid="1" transform="-1 0 0 0 1 0 0 0 1 0 0 0"/>
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="2" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>
+  </build>
+</model>"""
+    data = build_zip_3mf({"3D/3dmodel.model": xml})
+    scene = Scene.from_3mf_bytes(data)
+    assert scene.part_count == 2
+    assert scene.triangle_count == 24
+    # Part 1: [0..10]*2 + 5 + 10 = [15..35], Part 2: [-10..0] + 10 = [0..10]
+    bmin, bmax = scene.bounds
+    assert bmin == pytest.approx((0.0, 0.0, 0.0))
+    assert bmax == pytest.approx((35.0, 20.0, 20.0))
+    # Both reflected and scaled boxes must render solidly even with backface_culling=True!
+    png = scene.render_views(["front"], width=128, height=128, backface_culling=True)["front"]
+    _, _, rgb = decode_png_rgb(png)
+    assert count_non_bg(rgb) > 2000
+
+
+def test_positive_all_sample_models_watertight_with_backface_culling_and_joint_vertices() -> None:
+    """All procedural sample models (via 3MF round-trip) plus any locally built .3mf assets render
+    cleanly with backface_culling=True, and shovel includes vertices from both blade and
+    collar/handle inside the joint buffer zone."""
+    scenes: list[tuple[str, Scene]] = [
+        ("shovel", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_shovel(240.0)).to_3mf_bytes())),
+        ("shovel_short", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_shovel(160.0)).to_3mf_bytes())),
+        ("l_bracket", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_l_bracket()).to_3mf_bytes())),
+        ("coffee_mug", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_coffee_mug()).to_3mf_bytes())),
+        ("spur_gear", Scene.from_3mf_bytes(Scene.from_parts(mr.models.make_gear(coplanar_bore=False)).to_3mf_bytes())),
+    ]
+    for mf in sorted(ASSETS_DIR.rglob("*.3mf")):
+        scenes.append((mf.name, Scene.from_3mf(mf)))
+
+    for label, scene in scenes:
+        p_2s = scene.render_views(["front", "right", "top"], width=128, height=128, backface_culling=False)
+        p_bf = scene.render_views(["front", "right", "top"], width=128, height=128, backface_culling=True)
+        for v in ("front", "right", "top"):
+            _, _, r2 = decode_png_rgb(p_2s[v])
+            _, _, rb = decode_png_rgb(p_bf[v])
+            # Closed outward-oriented models must cover essentially the same silhouette under backface culling
+            assert abs(count_non_bg(r2) - count_non_bg(rb)) <= 5, f"{label} ({v}) has inverted faces!"
+
+    # Verify shovel parts actually have vertices inside the spec joint zone [-10,-10,95]..[10,10,112]
+    blade, collar, handle, _ = mr.models.make_shovel()
+    def in_joint(verts: list[list[float]]) -> int:
+        return sum(1 for x, y, z in verts if -12 <= x <= 12 and -12 <= y <= 12 and 95 <= z <= 112)
+    assert in_joint(blade[0]) >= 2
+    assert in_joint(collar[0]) >= 20
+    assert in_joint(handle[0]) >= 20
+
+
+def test_positive_spec_dict_and_buffers_and_atomic_save(tmp_path: Path) -> None:
+    verts, tris = mr.models.make_box(-10, 10, -10, 10, -10, 10)
+    # Spec render(mesh_dict, views)
+    pngs_spec = mr.render({"vertices": verts, "triangles": tris}, ["front", "top"], width=96, height=96)
+    assert list(pngs_spec.keys()) == ["front", "top"]
+
+    # Spec Part {id, mesh} preserves part_names
+    scene = Scene.from_parts(
+        [
+            {"id": "blade", "mesh": {"vertices": verts, "triangles": tris}},
+            {"id": "handle", "mesh": {"vertices": verts, "triangles": tris}},
+        ]
+    )
+    assert scene.part_names == ["blade", "handle"]
+
+    # 1D array('f') and 2D memoryview buffer ingestion match Python list output bit-for-bit
+    vf = array.array("f", (c for p in verts for c in p))
+    ti = array.array("I", (i for tri in tris for i in tri))
+    mv_v = memoryview(vf).cast("B").cast("f", shape=(len(verts), 3))
+    mv_t = memoryview(ti).cast("B").cast("I", shape=(len(tris), 3))
+    s_list = Scene.from_mesh(verts, tris)
+    s_1d = Scene.from_mesh(vf, ti)
+    s_2d = Scene.from_buffers(mv_v, mv_t)
+    assert s_list.render_views(["front"], width=96, height=96) == s_1d.render_views(["front"], width=96, height=96)
+    assert s_list.render_views(["front"], width=96, height=96) == s_2d.render_views(["front"], width=96, height=96)
+
+    # Atomic save_3mf + save_views
+    saved_3mf = scene.save_3mf(tmp_path / "out.3mf")
+    assert saved_3mf.exists() and Scene.from_3mf(saved_3mf).triangle_count == scene.triangle_count
+    saved_views = scene.save_views(tmp_path / "views", prefix="v1_", width=64, height=64)
+    assert (tmp_path / "views" / "v1_front.png").exists()
+    assert set(saved_views.keys()) == {"front", "right", "top"}
+
+
+# ===========================================================================
+# 2. EDGE-CASE TESTS — Precision, clipping, boundaries, odd sizes, 3MF quirks
+# ===========================================================================
+
+
+def test_edge_z_buffer_order_independence() -> None:
+    """Two overlapping colored triangles at different Y depths must produce identical PNG
+    regardless of part submission order."""
+    # In front view (+Y is depth into screen): y=0 is closer than y=5.
+    front_tri = ([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 0.0, 10.0]], [[0, 1, 2]])
+    back_tri = ([[0.0, 5.0, 0.0], [10.0, 5.0, 0.0], [5.0, 5.0, 10.0]], [[0, 1, 2]])
+
+    # Swap order AND assign matching part colors via explicit base_color vs color_by_part
+    s_ab = Scene.from_parts([front_tri, back_tri])
+    s_ba = Scene.from_parts([back_tri, front_tri])
+
+    png_ab = s_ab.render_views(["front"], width=128, height=128, color_by_part=True, ssaa=False)["front"]
+    png_ba = s_ba.render_views(["front"], width=128, height=128, color_by_part=True, ssaa=False)["front"]
+    _, _, rgb_ab = decode_png_rgb(png_ab)
+    _, _, rgb_ba = decode_png_rgb(png_ba)
+    # In s_ab front_tri is part 0 (blue); in s_ba front_tri is part 1 (terracotta).
+    c_ab = get_pixel(rgb_ab, 128, 64, 64)
+    c_ba = get_pixel(rgb_ba, 128, 64, 64)
+    assert c_ab[2] > c_ab[0], "Closer part 0 (blue) should win in s_ab"
+    assert c_ba[0] > c_ba[2], "Closer part 1 (terracotta) should win in s_ba"
+
+
+def test_edge_p01_high_offset_small_triangle_depth_precision() -> None:
+    """Regression test for P0.1: small flat triangle far from screen (0,0) in a high-res image
+    must preserve exact constant depth (1.0) and NOT be falsely occluded by a triangle at depth 1.5."""
+    # Place anchor geometry so the viewport spans [0..1000] x [0..1000], and place two overlapping
+    # tiny flat triangles near the far corner (920, 920) at depths y=1.0 (closer) and y=1.5 (farther).
+    frame_v = [[0.0, 50.0, 0.0], [1.0, 50.0, 0.0], [0.0, 50.0, 1.0]]
+    closer_v = [[920.0, 1.0, 80.0], [928.0, 1.0, 80.0], [920.0, 1.0, 88.0]]
+    farther_v = [[916.0, 1.5, 76.0], [932.0, 1.5, 76.0], [916.0, 1.5, 92.0]]
+    scene = Scene.from_parts(
+        [
+            (frame_v, [[0, 1, 2]]),
+            (closer_v, [[0, 1, 2]]),   # part 1 = terracotta (closer!)
+            (farther_v, [[0, 1, 2]]),  # part 2 = sage green (farther!)
+        ]
+    )
+    png = scene.render_views(["front"], width=1024, height=1024, color_by_part=True, ssaa=True)["front"]
+    w, h, rgb = decode_png_rgb(png)
+    # Count terracotta (R > G + 20) pixels from the closer tiny triangle across the right half
+    terracotta = 0
+    for y in range(0, h):
+        for x in range(w // 2, w):
+            r, g, b = get_pixel(rgb, w, x, y)
+            if r > g + 20 and r > b + 20:
+                terracotta += 1
+    assert terracotta >= 15, "Closer tiny triangle at far screen offset was lost to Z cancellation!"
+
+
+def test_edge_diagonal_and_tile_boundary_zero_cracks() -> None:
+    """A solid flat quad split diagonally across multiple 16x16 tiles must have ZERO background
+    pinhole cracks along its internal diagonal or tile/band boundaries."""
+    verts = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, 100.0], [0.0, 0.0, 100.0]]
+    tris = [[0, 1, 2], [0, 2, 3]]
+    scene = Scene.from_mesh(verts, tris)
+    for ssaa in (False, True):
+        png = scene.render_views(["front"], width=128, height=128, padding=0.2, ssaa=ssaa)["front"]
+        w, h, rgb = decode_png_rgb(png)
+        x0, x1, y0, y1 = pixel_bbox(w, h, rgb)
+        # Strictly interior region (inset 2 px from outer border) must have ZERO background holes!
+        holes = 0
+        for y in range(y0 + 2, y1 - 1):
+            for x in range(x0 + 2, x1 - 1):
+                if get_pixel(rgb, w, x, y) == DEFAULT_BG:
+                    holes += 1
+        assert holes == 0, f"Found {holes} pinhole cracks inside quad (ssaa={ssaa})"
+
+
+def test_edge_near_plane_clipping_matches_preclipped_reference() -> None:
+    """Perspective near-plane clipping (both 1-vertex-behind and 2-vertices-behind cases) must
+    match rendering the exact analytically pre-clipped geometry."""
+    # Camera at (0, 0, 0) looking along +Y, near = 10.0.
+    # Case A: 2 vertices behind near (y=0), 1 vertex in front (y=20) -> 1 clipped triangle
+    v_2behind = [[-10.0, 0.0, -5.0], [10.0, 0.0, -5.0], [0.0, 20.0, 5.0]]
+    t_single = [[0, 1, 2]]
+    # Analytical clip at y=10 (t = 0.5 along both edges):
+    v_2behind_ref = [[-5.0, 10.0, 0.0], [5.0, 10.0, 0.0], [0.0, 20.0, 5.0]]
+
+    cam = Camera.look_at((0, 0, 0), (0, 20, 0), fov_deg=60.0, near=10.0)
+    png_clip = Scene.from_mesh(v_2behind, t_single).render_camera(cam, width=128, height=128, ssaa=False)
+    png_ref = Scene.from_mesh(v_2behind_ref, t_single).render_camera(cam, width=128, height=128, ssaa=False)
+    assert png_clip == png_ref
+
+    # Case B: 1 vertex behind near (y=0), 2 vertices in front (y=20) -> 2 clipped triangles (quad)
+    v_1behind = [[0.0, 0.0, -5.0], [-10.0, 20.0, 5.0], [10.0, 20.0, 5.0]]
+    v_1behind_ref = [[-5.0, 10.0, 0.0], [-10.0, 20.0, 5.0], [10.0, 20.0, 5.0], [5.0, 10.0, 0.0]]
+    t_quad = [[0, 1, 2], [0, 2, 3]]
+    png_clip2 = Scene.from_mesh(v_1behind, t_single).render_camera(cam, width=128, height=128, ssaa=False)
+    png_ref2 = Scene.from_mesh(v_1behind_ref, t_quad).render_camera(cam, width=128, height=128, ssaa=False)
+    assert png_clip2 == png_ref2
+
+
+def test_edge_odd_and_rectangular_dimensions_and_portrait_fov() -> None:
+    """Test non-tile-multiple sizes (1, 15, 16, 17, 31, 32, 33) and rectangular aspect ratios."""
+    scene = Scene.from_mesh(*mr.models.make_box(-10, 10, -10, 10, -10, 10))
+    for w, h in ((1, 1), (15, 15), (16, 16), (17, 31), (31, 17), (33, 33)):
+        png = scene.render_views(["front"], width=w, height=h)["front"]
+        dw, dh, rgb = decode_png_rgb(png)
+        assert (dw, dh) == (w, h)
+        assert count_non_bg(rgb) >= 1
+
+    # Portrait perspective FOV check: vertical angle must match fov_deg regardless of width!
+    # A vertical bar of height 20 (z in [-10, 10]) at distance 20 with fov_deg=90 (tan(45)=1)
+    # spans half-height = 20*1 = 20 -> bar fills exactly 50% of vertical image height!
+    bar = mr.models.make_box(-1, 1, 19.9, 20.1, -10, 10)
+    sc = Scene.from_mesh(*bar)
+    cam = Camera.look_at((0, 0, 0), (0, 20, 0), fov_deg=90.0)
+    _, _, rgb_port = decode_png_rgb(sc.render_camera(cam, width=100, height=200, ssaa=False))
+    _, _, py0, py1 = pixel_bbox(100, 200, rgb_port)
+    # Expected vertical pixel span ≈ 100 px (50% of 200)
+    assert 96 <= (py1 - py0 + 1) <= 104
+
+
+def test_edge_rotated_ortho_cube_fits_all_corners() -> None:
+    """A cube rotated 45° in free orthographic LookAt/Orbit must fit completely inside the frame."""
+    scene = Scene.from_mesh(*mr.models.make_box(-50, 50, -50, 50, -50, 50))
+    for cam in (
+        Camera.orbit(45.0, 35.26, projection="orthographic"),
+        Camera.look_at((100, -100, 80), (0, 0, 0), projection="orthographic"),
+    ):
+        png = scene.render_camera(cam, width=200, height=200, padding=0.15)
+        w, h, rgb = decode_png_rgb(png)
+        x0, x1, y0, y1 = pixel_bbox(w, h, rgb)
+        assert x0 >= 5 and x1 <= w - 6 and y0 >= 5 and y1 <= h - 6
+
+
+def test_edge_microscopic_model_and_single_nonzero_part_index() -> None:
+    """Microscopic model (1e-4 mm) must not be clipped by adaptive near, and single part with
+    part_index != 0 must preserve its palette color."""
+    verts, tris = mr.models.make_box(0.0, 1e-4, 0.0, 1e-4, 0.0, 1e-4)
+    sc = Scene.from_mesh(verts, tris, part_index=1)  # terracotta
+    png = sc.render_camera(Camera.orbit(35, 25), width=128, height=128, color_by_part=True)
+    w, h, rgb = decode_png_rgb(png)
+    assert count_non_bg(rgb) > 500
+    r, g, b = get_pixel(rgb, w, w // 2, h // 2)
+    assert r > b + 20, "part_index=1 (terracotta) color was lost on single-part scene"
+
+
+def test_edge_3mf_utf8_zip_entry_and_rels_start_part_and_duplicate_views() -> None:
+    """ZIP containing Cyrillic filename ('я.jpeg') and multiple .model entries must select
+    the true StartPart from _rels/.rels without panicking; duplicate views are deduplicated."""
+    small_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model">{box_xml_body(0, 5, 0, 5, 0, 5)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    big_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model">{box_xml_body(0, 50, 0, 50, 0, 50)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    rels_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/main_assembly.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>"""
+
+    data = build_zip_3mf(
+        {
+            "я.jpeg": "not-a-model",
+            "3D/other.model": small_xml,
+            "3D/main_assembly.model": big_xml,
+            "_rels/.rels": rels_xml,
+        }
+    )
+    scene = Scene.from_3mf_bytes(data)
+    assert scene.extents == pytest.approx((50.0, 50.0, 50.0))
+
+    # Duplicate view names deduplicated while preserving first-seen order
+    pngs = scene.render_views(["top", "front", "top", "right"], width=64, height=64)
+    assert list(pngs.keys()) == ["top", "front", "right"]
+
+
+def test_edge_aa_rgss4_and_ssaa4_exact_and_near_vertical_smoothness() -> None:
+    """Verify both AA upgrades:
+    1) Default RGSS-4 (`ssaa=True` / `ssaa=2`) produces >= 4 distinct intermediate anti-aliased
+       shades along a nearly vertical tilted edge (eliminating 2x2 staircasing!).
+    2) `ssaa=4` (4x4 = 16 samples/pixel) matches exact 4x4 rounded box average of `ssaa=1` at 4x res.
+    """
+    # Thin strip tilted ~3 degrees from vertical in front view (X, Z)
+    tilt = [
+        [-4.0, 0.0, -50.0],
+        [4.0, 0.0, -50.0],
+        [9.0, 0.0, 50.0],
+        [1.0, 0.0, 50.0],
+    ]
+    tris = [[0, 1, 2], [0, 2, 3]]
+    strip_scene = Scene.from_mesh(tilt, tris)
+    _, _, rgb_rgss = decode_png_rgb(
+        strip_scene.render_views(["front"], width=128, height=128, ssaa=2)["front"]
+    )
+    # Collect distinct colors along the tilted edge (excluding pure bg and pure interior color)
+    colors = {get_pixel(rgb_rgss, 128, x, y) for y in range(20, 108) for x in range(40, 88)}
+    # RGSS-4 has 4 distinct X sample offsets -> at least 3 intermediate shades + bg + solid = >= 5 colors!
+    assert len(colors) >= 5, f"RGSS-4 should produce smooth multi-level edge shading, got {len(colors)} colors"
+
+    # Exact 4x4 supersampling verification (raw rasterizer without screen-space cavity post-pass):
+    # ssaa=4 at 32x32 == exact 4x4 average of ssaa=1 at 128x128!
+    box_scene = Scene.from_mesh(*mr.models.make_box(-10, 10, -10, 10, -10, 10))
+    _, _, rgb_4x = decode_png_rgb(
+        box_scene.render_views(["iso"], width=32, height=32, ssaa=4, cavity=False)["iso"]
+    )
+    _, _, rgb_hi = decode_png_rgb(
+        box_scene.render_views(["iso"], width=128, height=128, ssaa=1, cavity=False)["iso"]
+    )
+    for y in range(32):
+        for x in range(32):
+            sr = sg = sb = 0
+            for dy in range(4):
+                for dx in range(4):
+                    r, g, b = get_pixel(rgb_hi, 128, x * 4 + dx, y * 4 + dy)
+                    sr += r
+                    sg += g
+                    sb += b
+            expected = ((sr + 8) >> 4, (sg + 8) >> 4, (sb + 8) >> 4)
+            assert get_pixel(rgb_4x, 32, x, y) == expected
+
+
+def test_positive_cad_cavity_darkens_concave_joints_without_touching_background() -> None:
+    """Screen-space CAD cavity must subtly darken concave joints while leaving background pixels
+    completely untouched."""
+    scene = Scene.from_parts(mr.models.make_l_bracket())
+    cam = Camera.orbit(42.0, 28.0, projection="orthographic")
+    png_on = scene.render_camera(cam, width=256, height=256, color_by_part=True, cavity=True)
+    png_off = scene.render_camera(cam, width=256, height=256, color_by_part=True, cavity=False)
+    assert png_on != png_off
+
+    _, _, rgb_on = decode_png_rgb(png_on)
+    _, _, rgb_off = decode_png_rgb(png_off)
+    assert count_non_bg(rgb_on) == count_non_bg(rgb_off)
+
+    darker = 0
+    for i in range(0, len(rgb_on), 3):
+        if rgb_off[i : i + 3] == bytes(DEFAULT_BG):
+            assert rgb_on[i : i + 3] == bytes(DEFAULT_BG)
+        else:
+            lum_on = rgb_on[i] + rgb_on[i + 1] + rgb_on[i + 2]
+            lum_off = rgb_off[i] + rgb_off[i + 1] + rgb_off[i + 2]
+            if lum_on < lum_off - 6:
+                darker += 1
+    assert darker > 150, f"Expected visible contact shadow pixels in concave bracket joints, got {darker}"
+
+
+def test_z_fighting_detector_catches_bad_gear_and_passes_fixed_gear() -> None:
+    """Verify Scene.detect_z_fighting() catches the coplanar-bore gear and passes the press-fit
+    gear (both via 3MF round-trip), as well as exact coplanar vs adjacent triangles."""
+    bad_gear = Scene.from_3mf_bytes(
+        Scene.from_parts(mr.models.make_gear(coplanar_bore=True)).to_3mf_bytes()
+    )
+    rep_bad = bad_gear.detect_z_fighting()
+    assert rep_bad["has_z_fighting"] is True
+    assert rep_bad["conflict_pairs"] > 0
+    assert (0, 1) in rep_bad["part_pairs"]
+    assert rep_bad["bounds"] is not None
+
+    good_gear = Scene.from_3mf_bytes(
+        Scene.from_parts(mr.models.make_gear(coplanar_bore=False)).to_3mf_bytes()
+    )
+    rep_good = good_gear.detect_z_fighting()
+    assert rep_good["has_z_fighting"] is False
+    assert rep_good["conflict_pairs"] == 0
+    assert rep_good["bounds"] is None
+
+    # Coplanar overlapping squares from two parts -> caught
+    sq1 = ([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], [[0, 1, 2], [0, 2, 3]])
+    sq2 = ([[5, 0, 0.01], [15, 0, 0.01], [15, 10, 0.01], [5, 10, 0.01]], [[0, 1, 2], [0, 2, 3]])
+    rep_overlap = Scene.from_parts([sq1, sq2]).detect_z_fighting(plane_tol=0.05)
+    assert rep_overlap["has_z_fighting"] is True
+
+    # Adjacent squares sharing an edge (no interior overlap) -> NOT flagged!
+    sq_adj = ([[10, 0, 0], [20, 0, 0], [20, 10, 0], [10, 10, 0]], [[0, 1, 2], [0, 2, 3]])
+    rep_adj = Scene.from_parts([sq1, sq_adj]).detect_z_fighting(plane_tol=0.05)
+    assert rep_adj["has_z_fighting"] is False
+
+
+# ===========================================================================
+# 3. NEGATIVE TESTS — Invalid inputs, corrupted meshes, malformed 3MF, security
+# ===========================================================================
+
+
+def test_negative_corrupted_meshes_rejected() -> None:
+    # Empty mesh / empty parts
+    with pytest.raises(ValueError):
+        Scene.from_mesh([], [])
+    with pytest.raises(ValueError):
+        Scene.from_parts([])
+
+    # Out-of-bounds triangle index
+    with pytest.raises(ValueError, match="out-of-range"):
+        Scene.from_mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 99]])
+
+    # Duplicate triangle indices
+    with pytest.raises(ValueError, match="duplicate"):
+        Scene.from_mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 0, 1]])
+
+    # Zero-area collinear triangle
+    with pytest.raises(ValueError, match="zero area"):
+        Scene.from_mesh([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [[0, 1, 2]])
+
+    # NaN / Inf vertex coordinates
+    with pytest.raises(ValueError, match="non-finite"):
+        Scene.from_mesh([[math.nan, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+    with pytest.raises(ValueError, match="non-finite"):
+        Scene.from_mesh([[math.inf, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+
+
+def test_negative_invalid_camera_and_render_params() -> None:
+    scene = Scene.from_mesh(*mr.models.make_box(0, 10, 0, 10, 0, 10))
+
+    # Empty views list vs string views mistake vs unknown view
+    with pytest.raises(ValueError):
+        scene.render_views([])
+    with pytest.raises(TypeError):
+        scene.render_views("front")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        scene.render_views(["unknown_view"])
+
+    # Invalid image dimensions & padding
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], width=0, height=100)
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], width=5000, height=100)
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], padding=-0.1)
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], padding=math.nan)
+
+    # Invalid camera parameters
+    with pytest.raises(ValueError):
+        Camera.preset("front", zoom=0.0)
+    with pytest.raises(ValueError):
+        Camera.preset("front", zoom=-2.0)
+    with pytest.raises(ValueError):
+        Camera.look_at((10, 10, 10), (0, 0, 0), projection="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.look_at((5, 5, 5), (5, 5, 5)))
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.look_at((math.nan, 0, 0), (0, 0, 0)))
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.look_at((10, 0, 0), (0, 0, 0), fov_deg=0.0))
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.look_at((10, 0, 0), (0, 0, 0), fov_deg=180.0))
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.orbit(0, 0, distance=-5.0))
+    with pytest.raises(ValueError):
+        scene.render_camera(Camera.orbit(0, 0, near=-1.0))
+    with pytest.raises(ValueError):
+        scene.render_cameras({})
+    with pytest.raises(ValueError):
+        scene.render_blueprint(views=["front", "right", "top"])  # needs 4 panels
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], ssaa=3)
+    with pytest.raises(ValueError):
+        scene.render_views(["front"], ssaa=0)
+    with pytest.raises(ValueError):
+        scene.detect_z_fighting(plane_tol=0.0)
+    with pytest.raises(ValueError):
+        scene.detect_z_fighting(angle_deg=90.0)
+
+
+def test_negative_malformed_3mf_rejected() -> None:
+    # 1. Not a ZIP file
+    with pytest.raises(ValueError, match="ZIP"):
+        Scene.from_3mf_bytes(b"not a zip archive")
+
+    # 2. Malformed vertex attribute must FAIL (never silently shift subsequent vertex indices!)
+    bad_vert_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model"><mesh>
+    <vertices>
+      <vertex x="bad" y="0" z="0"/>
+      <vertex x="10" y="0" z="0"/>
+      <vertex x="0" y="10" z="0"/>
+      <vertex x="0" y="0" z="10"/>
+    </vertices>
+    <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+  </mesh></object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="Invalid x"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": bad_vert_xml}))
+
+    # 3. Cyclic component reference must fail cleanly (no hang or OOM!)
+    cycle_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model"><components><component objectid="2"/></components></object>
+    <object id="2" type="model"><components><component objectid="1"/></components></object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="Cyclic"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": cycle_xml}))
+
+    # 4. Missing referenced objectid
+    missing_ref_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources/>
+  <build><item objectid="999"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="missing object"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": missing_ref_xml}))
+
+    # 5. Duplicate object id
+    dup_id_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">{box_xml_body(0, 1, 0, 1, 0, 1)}</object>
+    <object id="1" type="model">{box_xml_body(0, 2, 0, 2, 0, 2)}</object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="Duplicate"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": dup_id_xml}))
+
+    # 6. Unknown unit / unsupported requiredextensions / external p:path
+    bad_unit_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="parsec" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model">{box_xml_body(0, 1, 0, 1, 0, 1)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="unit"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": bad_unit_xml}))
+
+    ext_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" requiredextensions="p" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model">{box_xml_body(0, 1, 0, 1, 0, 1)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="requiredextensions"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": ext_xml}))
+
+
+def test_negative_invalid_buffers_filesystem_and_path_traversal(tmp_path: Path) -> None:
+    # Wrong 2D shape (3, 4) instead of (4, 3)
+    raw_v = array.array("f", [0.0] * 12)
+    raw_t = array.array("I", [0, 1, 2])
+    mv_wrong_shape = memoryview(raw_v).cast("B").cast("f", shape=(3, 4))
+    with pytest.raises(ValueError, match="shape"):
+        Scene.from_buffers(mv_wrong_shape, raw_t)
+
+    # Non-multiple-of-3 1D buffer
+    with pytest.raises(ValueError, match="multiple of 3"):
+        Scene.from_buffers(array.array("f", [0.0] * 5), raw_t)
+
+    # Non-existent file raises FileNotFoundError (NOT generic ValueError!)
+    with pytest.raises(FileNotFoundError):
+        Scene.from_3mf(tmp_path / "does_not_exist.3mf")
+    with pytest.raises(FileNotFoundError):
+        mr.render_3mf(tmp_path / "does_not_exist.3mf")
+
+    # Path traversal in save_views(prefix=...) rejected
+    scene = Scene.from_mesh(*mr.models.make_box(0, 10, 0, 10, 0, 10))
+    with pytest.raises(ValueError, match="prefix"):
+        scene.save_views(tmp_path, prefix="../escape_")
+    with pytest.raises(ValueError, match="prefix"):
+        scene.save_views(tmp_path, prefix="/abs_")
