@@ -3,14 +3,18 @@
 //! This crate intentionally has no Python/PyO3 dependencies so it can be tested,
 //! benchmarked, and reused directly from Rust (`cargo test`).
 
+mod bvh;
 pub mod camera;
 mod font;
 mod grid;
 pub mod math;
 pub mod mesh;
+mod meshlet;
 mod png_stream;
 pub mod rasterizer;
+mod simd_rast;
 pub mod threemf;
+mod tile_rast;
 
 #[cfg(test)]
 mod tests {
@@ -157,5 +161,63 @@ mod tests {
             ..ParseLimits::default()
         };
         assert!(parse_3mf_bytes_with_limits(&bytes, exact).is_ok());
+    }
+
+    #[test]
+    fn bvh4_and_raster_backends_both_render_valid_cube_and_guard_band() {
+        use crate::camera::{CameraSpec, ProjectionMode};
+        use crate::math::Vec3;
+        use crate::rasterizer::{render_single_camera, RenderBackend};
+
+        let (verts, tris) = make_unit_cube();
+        let scene = Scene::from_owned_mesh(verts, tris, 0, Some("cube".into())).unwrap();
+        let cam = CameraSpec::Orbit {
+            azimuth_deg: 35.0,
+            elevation_deg: 25.0,
+            target: None,
+            distance: None,
+            up: None,
+            projection: ProjectionMode::Perspective,
+            fov_deg: 45.0,
+            zoom: 1.0,
+            near: 0.0,
+        };
+        for aa in [AaMode::None, AaMode::Rgss4, AaMode::Grid4x4] {
+            let opts_r = RenderOptions {
+                width: 96,
+                height: 96,
+                aa_mode: aa,
+                backend: RenderBackend::Raster,
+                ..RenderOptions::default()
+            };
+            let opts_b = RenderOptions {
+                backend: RenderBackend::Bvh4,
+                ..opts_r.clone()
+            };
+            let png_r = render_single_camera(&scene, &cam, &opts_r).unwrap();
+            let png_b = render_single_camera(&scene, &cam, &opts_b).unwrap();
+            assert!(png_r.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(png_b.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        // Guard-band clipping stress test: huge triangle zoomed 500x beyond +/-16384 px.
+        let zoom_cam = CameraSpec::LookAt {
+            position: Vec3::new(5.0, -0.05, 5.0),
+            target: Some(Vec3::new(5.0, 5.0, 5.0)),
+            up: Vec3::new(0.0, 0.0, 1.0),
+            projection: ProjectionMode::Orthographic,
+            fov_deg: 45.0,
+            ortho_half_extent: Some(0.001),
+            near: 0.0,
+        };
+        let opts_zoom = RenderOptions {
+            width: 64,
+            height: 64,
+            aa_mode: AaMode::Rgss4,
+            backend: RenderBackend::Raster,
+            ..RenderOptions::default()
+        };
+        let png_zoom = render_single_camera(&scene, &zoom_cam, &opts_zoom).unwrap();
+        assert!(png_zoom.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

@@ -314,11 +314,13 @@ class Scene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> dict[str, bytes]:
         """Render orthographic views (default: ``front``, ``right``, ``top``) in one shared scale.
 
         Axis-aligned views share an exact common scale; ``iso``/``iso_back`` auto-fit all 8 AABB corners.
         Set ``show_grid=True`` to draw pale millimeter grid lines behind the model plus border rulers/tags.
+        ``backend`` selects ``"auto"`` (default), ``"raster"``, or ``"bvh4"`` (pure-Rust SIMD ray-caster).
         """
         view_list = _validate_views_arg(views)
         return self._native.render_views(
@@ -333,6 +335,7 @@ class Scene:
             cavity=cavity,
             background=background,
             base_color=base_color,
+            backend=backend,
         )
 
     def render_camera(
@@ -349,6 +352,7 @@ class Scene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> bytes:
         """Render a single PNG from an arbitrary free :class:`Camera`."""
         return self._native.render_camera(
@@ -363,6 +367,7 @@ class Scene:
             cavity=cavity,
             background=background,
             base_color=base_color,
+            backend=backend,
         )
 
     def render_cameras(
@@ -379,6 +384,7 @@ class Scene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> dict[str, bytes]:
         """Render multiple named free cameras in parallel in a single Rust call (preserving order)."""
         if not cameras:
@@ -396,6 +402,7 @@ class Scene:
             cavity=cavity,
             background=background,
             base_color=base_color,
+            backend=backend,
         )
 
     def render_blueprint(
@@ -413,6 +420,7 @@ class Scene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> bytes:
         """Render a combined 2x2 engineering drawing PNG (Front | Right / Top | Iso).
 
@@ -433,6 +441,7 @@ class Scene:
             cavity=cavity,
             background=background,
             base_color=base_color,
+            backend=backend,
         )
 
     def save_views(

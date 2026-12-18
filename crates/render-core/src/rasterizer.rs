@@ -2,32 +2,53 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use crate::bvh::render_bvh4_to_rgb_strips;
 use crate::camera::{CameraSpec, ResolvedCamera, ResolvedProjection};
 use crate::font::{badge_size_px, draw_badge_in_band, FontWeight};
 use crate::grid::{format_dim_mm, OrthoGrid};
 use crate::math::{AxisPreset, Vec3};
 use crate::mesh::Scene;
+use crate::meshlet::VERT_BLOCK_SIZE;
 use crate::png_stream::StreamingPngEncoder;
+use crate::tile_rast::{
+    exceeds_guard_band, guard_band_clip_2d, quantize_coord, sample_grid_bbox_fixed, TileStateGrid,
+    TileStateRgss4, TriRef, TriSetup, VIS_EMPTY,
+};
 
-const TILE_PIXELS_MAX: usize = 32 * 32; // 1024 samples -> 4 KB zbuf + 4 KB cbuf in L1 cache!
 const TILE_COL_CHUNK: usize = 32; // Bounds per-chunk tile hit list memory even at 4096px SSAA 4x4.
 const MAX_CHUNK_TILE_HITS: usize = 16_000_000;
+/// Threshold (in tiles spanned horizontally within one band) separating local tile binning from
+/// band-wide two-level binning (eliminates hit-list blowup on wide close-up faces).
+const WIDE_TILE_SPAN_THRESHOLD: u16 = 4;
 
-/// 4x Rotated-Grid Supersampling (RGSS) subpixel offsets relative to pixel center (0.5, 0.5).
-/// Sample positions are (1/8, 3/8), (3/8, 7/8), (5/8, 1/8), (7/8, 5/8) -> 4 distinct X and 4 distinct Y!
-const RGSS4_OFFSETS: [(f32, f32); 4] = [
-    (-0.375, -0.125),
-    (-0.125, 0.375),
-    (0.125, -0.375),
-    (0.375, 0.125),
-];
+/// Rendering backend selector (`Auto` chooses the fastest pure-Rust backend automatically).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RenderBackend {
+    #[default]
+    Auto,
+    Raster,
+    Bvh4,
+}
 
-/// Anti-aliasing mode (all three fit inside the exact same 8 KB L1-cache stack tile buffer!).
+impl RenderBackend {
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "raster" | "rasterizer" => Ok(Self::Raster),
+            "bvh" | "bvh4" | "ray" | "raycast" => Ok(Self::Bvh4),
+            other => Err(format!(
+                "Unknown backend '{other}'. Expected 'auto', 'raster', or 'bvh4'."
+            )),
+        }
+    }
+}
+
+/// Anti-aliasing mode (all three fit inside the exact same ~8 KB L1-cache stack tile buffer!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AaMode {
     /// 1 sample/pixel (no AA), 16x16 output tiles.
     None,
-    /// 4x Rotated-Grid SSAA (default for `ssaa=True` or `ssaa=2`), 16x16 output tiles x 4 sample planes.
+    /// 4x Rotated-Grid SSAA (default for `ssaa=True` or `ssaa=2`), 16x16 output tiles x 4 SIMD samples.
     Rgss4,
     /// 4x4 = 16-sample SSAA (`ssaa=4`), 8x8 output tiles x 4x4 subpixels = 32x32 subpixels.
     Grid4x4,
@@ -46,7 +67,7 @@ impl AaMode {
     }
 
     #[inline(always)]
-    const fn tile_out(self) -> usize {
+    pub(crate) const fn tile_out(self) -> usize {
         match self {
             Self::None | Self::Rgss4 => 16,
             Self::Grid4x4 => 8,
@@ -79,6 +100,7 @@ pub struct RenderOptions {
     pub cavity: bool,
     pub background: [u8; 3],
     pub base_color: [u8; 3],
+    pub backend: RenderBackend,
 }
 
 impl Default for RenderOptions {
@@ -94,6 +116,7 @@ impl Default for RenderOptions {
             cavity: true,
             background: [245, 247, 250],
             base_color: [148, 174, 206],
+            backend: RenderBackend::Auto,
         }
     }
 }
@@ -111,22 +134,8 @@ const PART_PALETTE: &[[u8; 3]] = &[
 ];
 
 #[inline(always)]
-const fn pack_rgb(rgb: [u8; 3]) -> u32 {
+pub(crate) const fn pack_rgb(rgb: [u8; 3]) -> u32 {
     (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16)
-}
-
-#[inline(always)]
-fn safe_floor(x: f32) -> i32 {
-    let c = x.clamp(-1.0e7, 1.0e7);
-    let i = c as i32;
-    i - ((c < i as f32) as i32)
-}
-
-#[inline(always)]
-fn safe_ceil(x: f32) -> i32 {
-    let c = x.clamp(-1.0e7, 1.0e7);
-    let i = c as i32;
-    i + ((c > i as f32) as i32)
 }
 
 #[inline(always)]
@@ -139,647 +148,7 @@ fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
-#[inline(always)]
-fn fmin3(a: f32, b: f32, c: f32) -> f32 {
-    fmin(fmin(a, b), c)
-}
-
-#[inline(always)]
-fn fmax3(a: f32, b: f32, c: f32) -> f32 {
-    fmax(fmax(a, b), c)
-}
-
-/// Consistent signed 2x screen-space area used across all `prepare` branches and `TriSetup::build`.
-/// Uses fast `f32` and promotes to exact `f64` whenever the triangle is small/thin.
-#[inline(always)]
-fn signed_area2(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f64 {
-    let fast = (y1 - y0) * (x2 - x0) - (x1 - x0) * (y2 - y0);
-    if fast.is_finite() && fast.abs() > 1e-3 {
-        fast as f64
-    } else {
-        let dx1 = x1 as f64 - x0 as f64;
-        let dy1 = y1 as f64 - y0 as f64;
-        let dx2 = x2 as f64 - x0 as f64;
-        let dy2 = y2 as f64 - y0 as f64;
-        dy1 * dx2 - dx1 * dy2
-    }
-}
-
-/// Tight conservative sample-grid bounding box in subpixel coordinates `[0..rw) x [0..rh)`.
-/// Drops micro-triangles strictly between sample locations before binning and shading.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_grid_bbox(
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    rw: i32,
-    rh: i32,
-    aa_mode: AaMode,
-) -> Option<(i32, i32, i32, i32)> {
-    let xmin = fmin3(x0, x1, x2);
-    let xmax = fmax3(x0, x1, x2);
-    let ymin = fmin3(y0, y1, y2);
-    let ymax = fmax3(y0, y1, y2);
-    if !xmin.is_finite() || !xmax.is_finite() || !ymin.is_finite() || !ymax.is_finite() {
-        return None;
-    }
-    let (lo_off, hi_off) = match aa_mode {
-        AaMode::Rgss4 => (0.875_1f32, 0.124_9f32),
-        AaMode::None | AaMode::Grid4x4 => (0.500_1f32, 0.499_9f32),
-    };
-    let min_x = safe_ceil(xmin - lo_off).max(0);
-    let max_x = safe_floor(xmax - hi_off).min(rw - 1);
-    if min_x > max_x {
-        return None;
-    }
-    let min_y = safe_ceil(ymin - lo_off).max(0);
-    let max_y = safe_floor(ymax - hi_off).min(rh - 1);
-    if min_y > max_y {
-        return None;
-    }
-    Some((min_x, max_x, min_y, max_y))
-}
-
-/// Watertight canonical-order `f64` half-plane test for directed edge `a -> b` of a
-/// positively-oriented triangle (screen Y-down, `area > 0`).
-///
-/// For any two neighboring triangles sharing edge `(P, Q)` in opposite directions, both evaluate
-/// the exact same sorted vertex pair `(lo, hi)` in `f64` -> bitwise opposite partitioning with
-/// ZERO cracks and ZERO double-hits along all shared edges!
-#[inline(always)]
-fn canonical_edge_inside(ax: f64, ay: f64, bx: f64, by: f64, sx: f64, sy: f64) -> bool {
-    let swapped = ay > by || (ay == by && ax > bx);
-    let (lx, ly, hx, hy) = if swapped {
-        (bx, by, ax, ay)
-    } else {
-        (ax, ay, bx, by)
-    };
-    let val = (hy - ly) * (sx - lx) - (hx - lx) * (sy - ly);
-    if !swapped {
-        if hy > ly {
-            val >= 0.0
-        } else {
-            val > 0.0
-        }
-    } else if hy > ly {
-        val < 0.0
-    } else {
-        val <= 0.0
-    }
-}
-
-/// Compact pre-computed setup for a projected triangle.
-/// Stores oriented vertex coordinates for exact shared-edge tie-breaking at scanline boundaries,
-/// plus fast `f32` incremental coefficients for interior loops.
-#[derive(Clone, Copy)]
-struct TriSetup {
-    a0: f32,
-    b0: f32,
-    e0_origin: f32,
-    inv_a0: f32,
-    a1: f32,
-    b1: f32,
-    e1_origin: f32,
-    inv_a1: f32,
-    a2: f32,
-    b2: f32,
-    e2_origin: f32,
-    inv_a2: f32,
-    dz_dx: f32,
-    dz_dy: f32,
-    z_origin: f32,
-    vx: [f32; 3],
-    vy: [f32; 3],
-    edge_eps: [f32; 3],
-    color: u32,
-    min_x: i32,
-    max_x: i32,
-    min_y: i32,
-    max_y: i32,
-    is_small: bool,
-}
-
-impl TriSetup {
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn build(
-        x0: f32,
-        y0: f32,
-        z0: f32,
-        mut x1: f32,
-        mut y1: f32,
-        mut z1: f32,
-        mut x2: f32,
-        mut y2: f32,
-        mut z2: f32,
-        color: u32,
-        rw: i32,
-        rh: i32,
-        aa_mode: AaMode,
-        backface_culling: bool,
-    ) -> Option<Self> {
-        if !x0.is_finite()
-            || !y0.is_finite()
-            || !z0.is_finite()
-            || !x1.is_finite()
-            || !y1.is_finite()
-            || !z1.is_finite()
-            || !x2.is_finite()
-            || !y2.is_finite()
-            || !z2.is_finite()
-        {
-            return None;
-        }
-
-        let mut dx1 = x1 as f64 - x0 as f64;
-        let mut dy1 = y1 as f64 - y0 as f64;
-        let mut dx2 = x2 as f64 - x0 as f64;
-        let mut dy2 = y2 as f64 - y0 as f64;
-
-        let mut area = dy1 * dx2 - dx1 * dy2;
-        if !area.is_finite() || area.abs() <= 1e-9 {
-            return None;
-        }
-        if area < 0.0 {
-            if backface_culling {
-                return None;
-            }
-            std::mem::swap(&mut x1, &mut x2);
-            std::mem::swap(&mut y1, &mut y2);
-            std::mem::swap(&mut z1, &mut z2);
-            std::mem::swap(&mut dx1, &mut dx2);
-            std::mem::swap(&mut dy1, &mut dy2);
-            area = -area;
-        }
-
-        let (min_x, max_x, min_y, max_y) =
-            sample_grid_bbox(x0, y0, x1, y1, x2, y2, rw, rh, aa_mode)?;
-
-        let x0d = x0 as f64;
-        let y0d = y0 as f64;
-        let x1d = x1 as f64;
-        let y1d = y1 as f64;
-        let x2d = x2 as f64;
-        let y2d = y2 as f64;
-
-        let a0d = y2d - y1d;
-        let b0d = x1d - x2d;
-        let a1d = y0d - y2d;
-        let b1d = x2d - x0d;
-        let a2d = y1d - y0d;
-        let b2d = x0d - x1d;
-
-        let dz1 = z1 as f64 - z0 as f64;
-        let dz2 = z2 as f64 - z0 as f64;
-        let inv_area = 1.0 / area;
-        let dz_dx_d = (dz2 * dy1 - dz1 * dy2) * inv_area;
-        let dz_dy_d = (dx2 * dz1 - dx1 * dz2) * inv_area;
-
-        let ox = min_x as f64 + 0.5;
-        let oy = min_y as f64 + 0.5;
-
-        let e0_origin = (a0d * (ox - x1d) + b0d * (oy - y1d)) as f32;
-        let e1_origin = (a1d * (ox - x2d) + b1d * (oy - y2d)) as f32;
-        let e2_origin = (a2d * (ox - x0d) + b2d * (oy - y0d)) as f32;
-        let z_origin = (z0 as f64 + dz_dx_d * (ox - x0d) + dz_dy_d * (oy - y0d)) as f32;
-
-        let a0 = a0d as f32;
-        let b0 = b0d as f32;
-        let a1 = a1d as f32;
-        let b1 = b1d as f32;
-        let a2 = a2d as f32;
-        let b2 = b2d as f32;
-        let dz_dx = dz_dx_d as f32;
-        let dz_dy = dz_dy_d as f32;
-
-        if !e0_origin.is_finite()
-            || !e1_origin.is_finite()
-            || !e2_origin.is_finite()
-            || !z_origin.is_finite()
-            || !a0.is_finite()
-            || !b0.is_finite()
-            || !a1.is_finite()
-            || !b1.is_finite()
-            || !a2.is_finite()
-            || !b2.is_finite()
-            || !dz_dx.is_finite()
-            || !dz_dy.is_finite()
-        {
-            return None;
-        }
-
-        let bbox_w = max_x - min_x;
-        let bbox_h = max_y - min_y;
-        let is_small = bbox_w <= 12 && bbox_h <= 12;
-
-        let (inv_a0, inv_a1, inv_a2) = if is_small {
-            (0.0, 0.0, 0.0)
-        } else {
-            let ia0 = if a0 != 0.0 { (1.0 / a0d) as f32 } else { 0.0 };
-            let ia1 = if a1 != 0.0 { (1.0 / a1d) as f32 } else { 0.0 };
-            let ia2 = if a2 != 0.0 { (1.0 / a2d) as f32 } else { 0.0 };
-            if !ia0.is_finite() || !ia1.is_finite() || !ia2.is_finite() {
-                return None;
-            }
-            (ia0, ia1, ia2)
-        };
-
-        // Guard band for Pineda fast path: only fall back to exact f64 canonical test when a sample
-        // lands within ~1e-5 pixels of an edge.
-        let edge_eps = [
-            (a0.abs() + b0.abs()) * 1e-5 + 1e-7,
-            (a1.abs() + b1.abs()) * 1e-5 + 1e-7,
-            (a2.abs() + b2.abs()) * 1e-5 + 1e-7,
-        ];
-
-        Some(Self {
-            a0,
-            b0,
-            e0_origin,
-            inv_a0,
-            a1,
-            b1,
-            e1_origin,
-            inv_a1,
-            a2,
-            b2,
-            e2_origin,
-            inv_a2,
-            dz_dx,
-            dz_dy,
-            z_origin,
-            vx: [x0, x1, x2],
-            vy: [y0, y1, y2],
-            edge_eps,
-            color,
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-            is_small,
-        })
-    }
-
-    /// Exact canonical-order `f64` point-in-triangle test at sample `(px + 0.5 + dx_s, py + 0.5 + dy_s)`.
-    #[inline(always)]
-    fn point_inside_exact(&self, px: i32, py: i32, dx_s: f32, dy_s: f32) -> bool {
-        let sx = px as f64 + 0.5 + dx_s as f64;
-        let sy = py as f64 + 0.5 + dy_s as f64;
-        let x0 = self.vx[0] as f64;
-        let y0 = self.vy[0] as f64;
-        let x1 = self.vx[1] as f64;
-        let y1 = self.vy[1] as f64;
-        let x2 = self.vx[2] as f64;
-        let y2 = self.vy[2] as f64;
-        canonical_edge_inside(x1, y1, x2, y2, sx, sy)
-            && canonical_edge_inside(x2, y2, x0, y0, sx, sy)
-            && canonical_edge_inside(x0, y0, x1, y1, sx, sy)
-    }
-
-    /// Compute conservative horizontal `[bx0, bx1]` span within subpixel band rows `[band_y0, band_y1]`.
-    #[inline]
-    fn band_x_span(&self, band_y0: i32, band_y1: i32, subpixel_margin: f32) -> Option<(i32, i32)> {
-        let y0 = self.min_y.max(band_y0);
-        let y1 = self.max_y.min(band_y1);
-        if y0 > y1 {
-            return None;
-        }
-        if self.is_small {
-            return Some((self.min_x, self.max_x));
-        }
-
-        let dy0 = (y0 - self.min_y) as f32 - subpixel_margin;
-        let dy1 = (y1 - self.min_y) as f32 + subpixel_margin;
-
-        let mut lo = self.min_x;
-        let mut hi = self.max_x;
-
-        let edges = [
-            (self.a0, self.b0, self.e0_origin, self.inv_a0),
-            (self.a1, self.b1, self.e1_origin, self.inv_a1),
-            (self.a2, self.b2, self.e2_origin, self.inv_a2),
-        ];
-        for (a, b, e0, inv_a) in edges {
-            let extra = subpixel_margin * a.abs();
-            let r_top = e0 + b * dy0 + extra;
-            let r_bot = e0 + b * dy1 + extra;
-            if a > 0.0 {
-                let r_max = fmax(r_top, r_bot);
-                lo = lo.max(self.min_x + safe_floor(-r_max * inv_a) - 1);
-            } else if a < 0.0 {
-                let r_max = fmax(r_top, r_bot);
-                hi = hi.min(self.min_x + safe_ceil(-r_max * inv_a) + 1);
-            } else if r_top < -1e-4 && r_bot < -1e-4 {
-                return None;
-            }
-        }
-
-        let lo_c = lo.max(self.min_x);
-        let hi_c = hi.min(self.max_x);
-        if lo_c <= hi_c {
-            Some((lo_c, hi_c))
-        } else {
-            None
-        }
-    }
-
-    /// Rasterize triangle into a tile slice at subpixel sample offset `(dx_s, dy_s)` relative to
-    /// pixel center `(0.5, 0.5)`. Works identically for standard grid `(0.0, 0.0)` and RGSS-4 planes!
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn rasterize_tile_shifted(
-        &self,
-        tile_x0: i32,
-        tile_y0: i32,
-        tile_w: i32,
-        tile_h: i32,
-        tile_stride: usize,
-        dx_s: f32,
-        dy_s: f32,
-        tile_z: &mut [f32],
-        tile_c: &mut [u32],
-    ) {
-        let tx1 = tile_x0 + tile_w - 1;
-        let ty1 = tile_y0 + tile_h - 1;
-
-        let y_start = self.min_y.max(tile_y0);
-        let y_end = self.max_y.min(ty1);
-        if y_start > y_end {
-            return;
-        }
-        let x_clamp_lo = self.min_x.max(tile_x0);
-        let x_clamp_hi = self.max_x.min(tx1);
-        if x_clamp_lo > x_clamp_hi {
-            return;
-        }
-
-        let e0_base = self.e0_origin + self.a0 * dx_s + self.b0 * dy_s;
-        let e1_base = self.e1_origin + self.a1 * dx_s + self.b1 * dy_s;
-        let e2_base = self.e2_origin + self.a2 * dx_s + self.b2 * dy_s;
-        let z_base = self.z_origin + self.dz_dx * dx_s + self.dz_dy * dy_s;
-
-        if self.is_small {
-            self.rasterize_tile_pineda_shifted(
-                tile_x0,
-                tile_y0,
-                tile_stride,
-                x_clamp_lo,
-                x_clamp_hi,
-                y_start,
-                y_end,
-                dx_s,
-                dy_s,
-                e0_base,
-                e1_base,
-                e2_base,
-                z_base,
-                tile_z,
-                tile_c,
-            );
-            return;
-        }
-
-        let dy_init = (y_start - self.min_y) as f32;
-        let mut r0 = e0_base + self.b0 * dy_init;
-        let mut r1 = e1_base + self.b1 * dy_init;
-        let mut r2 = e2_base + self.b2 * dy_init;
-        let mut z_row_origin = z_base + self.dz_dy * dy_init;
-
-        let u_clamp_lo = x_clamp_lo - self.min_x;
-        let u_clamp_hi = x_clamp_hi - self.min_x;
-
-        let color = self.color;
-        let dz_dx = self.dz_dx;
-        let dz_dx2 = dz_dx * 2.0;
-        let dz_dx3 = dz_dx * 3.0;
-        let dz_dx4 = dz_dx * 4.0;
-
-        for py in y_start..=y_end {
-            let mut u0 = u_clamp_lo;
-            let mut u1 = u_clamp_hi;
-
-            // Compute fast conservative span candidate, then refine endpoints with exact canonical f64
-            // edge checks so shared diagonals NEVER crack or double-cover regardless of local `min_x`.
-            let mut skip_row = false;
-            if self.a0 > 0.0 {
-                u0 = u0.max(safe_floor(-r0 * self.inv_a0) - 1);
-            } else if self.a0 < 0.0 {
-                u1 = u1.min(safe_ceil(-r0 * self.inv_a0) + 1);
-            } else if r0 < -self.edge_eps[0] {
-                skip_row = true;
-            }
-
-            if !skip_row {
-                if self.a1 > 0.0 {
-                    u0 = u0.max(safe_floor(-r1 * self.inv_a1) - 1);
-                } else if self.a1 < 0.0 {
-                    u1 = u1.min(safe_ceil(-r1 * self.inv_a1) + 1);
-                } else if r1 < -self.edge_eps[1] {
-                    skip_row = true;
-                }
-            }
-
-            if !skip_row {
-                if self.a2 > 0.0 {
-                    u0 = u0.max(safe_floor(-r2 * self.inv_a2) - 1);
-                } else if self.a2 < 0.0 {
-                    u1 = u1.min(safe_ceil(-r2 * self.inv_a2) + 1);
-                } else if r2 < -self.edge_eps[2] {
-                    skip_row = true;
-                }
-            }
-
-            if !skip_row && u0 <= u1 {
-                // Trim left/right candidate pixels against the exact canonical f64 edge partition.
-                while u0 <= u1 && !self.point_inside_exact(self.min_x + u0, py, dx_s, dy_s) {
-                    u0 += 1;
-                }
-                if u0 <= u1 {
-                    while u1 > u0 && !self.point_inside_exact(self.min_x + u1, py, dx_s, dy_s) {
-                        u1 -= 1;
-                    }
-                    // Also guard shallow edges where f32 inv_a drifted slightly inward.
-                    while u0 > u_clamp_lo
-                        && self.point_inside_exact(self.min_x + u0 - 1, py, dx_s, dy_s)
-                    {
-                        u0 -= 1;
-                    }
-                    while u1 < u_clamp_hi
-                        && self.point_inside_exact(self.min_x + u1 + 1, py, dx_s, dy_s)
-                    {
-                        u1 += 1;
-                    }
-
-                    let ix0 = self.min_x + u0;
-                    let ix1 = self.min_x + u1;
-                    let ly = (py - tile_y0) as usize;
-                    let lx0 = (ix0 - tile_x0) as usize;
-                    let lx1 = (ix1 - tile_x0) as usize;
-                    let row_off = ly * tile_stride;
-
-                    let mut z = z_row_origin + (u0 as f32) * dz_dx;
-                    let z_slice = &mut tile_z[row_off + lx0..=row_off + lx1];
-                    let c_slice = &mut tile_c[row_off + lx0..=row_off + lx1];
-
-                    let mut z_chunks = z_slice.chunks_exact_mut(4);
-                    let mut c_chunks = c_slice.chunks_exact_mut(4);
-                    for (zc, cc) in z_chunks.by_ref().zip(c_chunks.by_ref()) {
-                        let z0 = z;
-                        let z1 = z + dz_dx;
-                        let z2 = z + dz_dx2;
-                        let z3 = z + dz_dx3;
-                        if z0 < zc[0] {
-                            zc[0] = z0;
-                            cc[0] = color;
-                        }
-                        if z1 < zc[1] {
-                            zc[1] = z1;
-                            cc[1] = color;
-                        }
-                        if z2 < zc[2] {
-                            zc[2] = z2;
-                            cc[2] = color;
-                        }
-                        if z3 < zc[3] {
-                            zc[3] = z3;
-                            cc[3] = color;
-                        }
-                        z += dz_dx4;
-                    }
-                    for (zb, cb) in z_chunks
-                        .into_remainder()
-                        .iter_mut()
-                        .zip(c_chunks.into_remainder().iter_mut())
-                    {
-                        if z < *zb {
-                            *zb = z;
-                            *cb = color;
-                        }
-                        z += dz_dx;
-                    }
-                }
-            }
-
-            r0 += self.b0;
-            r1 += self.b1;
-            r2 += self.b2;
-            z_row_origin += self.dz_dy;
-        }
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn rasterize_tile_pineda_shifted(
-        &self,
-        tile_x0: i32,
-        tile_y0: i32,
-        tile_stride: usize,
-        x0: i32,
-        x1: i32,
-        y0: i32,
-        y1: i32,
-        dx_s: f32,
-        dy_s: f32,
-        e0_base: f32,
-        e1_base: f32,
-        e2_base: f32,
-        z_base: f32,
-        tile_z: &mut [f32],
-        tile_c: &mut [u32],
-    ) {
-        let du = (x0 - self.min_x) as f32;
-        let dv = (y0 - self.min_y) as f32;
-
-        let mut e0_row = e0_base + self.a0 * du + self.b0 * dv;
-        let mut e1_row = e1_base + self.a1 * du + self.b1 * dv;
-        let mut e2_row = e2_base + self.a2 * du + self.b2 * dv;
-        let mut z_row = z_base + self.dz_dx * du + self.dz_dy * dv;
-
-        let lx0 = (x0 - tile_x0) as usize;
-        let lx1 = (x1 - tile_x0) as usize;
-        let color = self.color;
-        let eps0 = self.edge_eps[0];
-        let eps1 = self.edge_eps[1];
-        let eps2 = self.edge_eps[2];
-
-        for py in y0..=y1 {
-            let mut e0 = e0_row;
-            let mut e1 = e1_row;
-            let mut e2 = e2_row;
-            let mut z = z_row;
-            let row_off = ((py - tile_y0) as usize) * tile_stride;
-            let z_slice = &mut tile_z[row_off + lx0..=row_off + lx1];
-            let c_slice = &mut tile_c[row_off + lx0..=row_off + lx1];
-
-            for (dx_i, (zb, cb)) in z_slice.iter_mut().zip(c_slice.iter_mut()).enumerate() {
-                if z < *zb {
-                    let inside = if e0 > eps0 && e1 > eps1 && e2 > eps2 {
-                        true
-                    } else if e0 < -eps0 || e1 < -eps1 || e2 < -eps2 {
-                        false
-                    } else {
-                        self.point_inside_exact(x0 + dx_i as i32, py, dx_s, dy_s)
-                    };
-                    if inside {
-                        *zb = z;
-                        *cb = color;
-                    }
-                }
-                e0 += self.a0;
-                e1 += self.a1;
-                e2 += self.a2;
-                z += self.dz_dx;
-            }
-
-            e0_row += self.b0;
-            e1_row += self.b1;
-            e2_row += self.b2;
-            z_row += self.dz_dy;
-        }
-    }
-}
-
-/// Compact 32-bit triangle reference (top bit distinguishes clipped vs original triangle).
-/// Cuts view binning and active storage by 4x compared to `(usize, bool)`.
-#[derive(Clone, Copy)]
-struct TriRef(u32);
-
-impl TriRef {
-    const CLIPPED_BIT: u32 = 0x8000_0000;
-    const INDEX_MASK: u32 = 0x7FFF_FFFF;
-
-    #[inline(always)]
-    fn original(idx: usize) -> Result<Self, String> {
-        if idx > Self::INDEX_MASK as usize {
-            return Err("Triangle index exceeds 31-bit compact reference limit".to_string());
-        }
-        Ok(Self(idx as u32))
-    }
-
-    #[inline(always)]
-    fn clipped(idx: usize) -> Result<Self, String> {
-        if idx > Self::INDEX_MASK as usize {
-            return Err("Clipped triangle index exceeds 31-bit compact reference limit".to_string());
-        }
-        Ok(Self((idx as u32) | Self::CLIPPED_BIT))
-    }
-
-    #[inline(always)]
-    fn is_clipped(self) -> bool {
-        (self.0 & Self::CLIPPED_BIT) != 0
-    }
-
-    #[inline(always)]
-    fn index(self) -> usize {
-        (self.0 & Self::INDEX_MASK) as usize
-    }
-}
-
-/// Compact 8-byte band entry `(TriRef, u16)` (3x smaller than `(TriRef_16B, u16)`).
+/// Compact 8-byte band entry `(TriRef, u16)`.
 #[derive(Clone, Copy)]
 struct BinEntry {
     tref: TriRef,
@@ -807,7 +176,14 @@ struct BandScratch {
     tile_counts: Vec<u32>,
     tile_offsets: Vec<u32>,
     tile_tris: Vec<u32>,
-    spans: Vec<(u32, u16, u16)>,
+    /// Small triangles spanning `<= WIDE_TILE_SPAN_THRESHOLD` tiles in this band.
+    spans_small: Vec<(u32, u16, u16)>,
+    /// Wide triangles spanning `> WIDE_TILE_SPAN_THRESHOLD` tiles (two-level binning, never replicated).
+    spans_wide: Vec<(u32, u16, u16)>,
+    /// Reusable per-worker L1 tile states (allocated once per worker, zero per-band memset!).
+    rgss_state: Box<TileStateRgss4>,
+    grid16_state: Box<TileStateGrid<16, 256, 16>>,
+    grid32_state: Box<TileStateGrid<32, 1024, 64>>,
 }
 
 impl BandScratch {
@@ -817,8 +193,43 @@ impl BandScratch {
             tile_counts: Vec::with_capacity(cap),
             tile_offsets: Vec::with_capacity(cap + 1),
             tile_tris: Vec::new(),
-            spans: Vec::new(),
+            spans_small: Vec::new(),
+            spans_wide: Vec::new(),
+            rgss_state: Box::new(TileStateRgss4::new()),
+            grid16_state: Box::new(TileStateGrid::new()),
+            grid32_state: Box::new(TileStateGrid::new()),
         }
+    }
+}
+
+/// 64-entry direct-mapped L1 stack shade cache for Visibility Buffer resolution.
+/// Ensures `shade_triangle` is computed at most once per visible triangle per tile (and 0x if occluded!).
+struct TileShadeCache {
+    keys: [u32; 64],
+    vals: [u32; 64],
+    part_cursor: usize,
+}
+
+impl TileShadeCache {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            keys: [VIS_EMPTY; 64],
+            vals: [0u32; 64],
+            part_cursor: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_or_shade(&mut self, view: &PreparedView, scene: &Scene, vis_id: u32) -> u32 {
+        let slot = ((vis_id.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63;
+        if self.keys[slot] == vis_id {
+            return self.vals[slot];
+        }
+        let c = view.shade_vis_id(scene, vis_id, &mut self.part_cursor);
+        self.keys[slot] = vis_id;
+        self.vals[slot] = c;
+        c
     }
 }
 
@@ -850,7 +261,7 @@ struct PreparedView {
 /// Scale-invariant CAD shading: uses fast `f32` cross product on normal meshes and automatically
 /// falls back to scale-normalized `f64` when raw `n_len_sq` underflows (1e-7) or overflows (1e11).
 #[inline(always)]
-fn shade_triangle(
+pub(crate) fn shade_triangle(
     c0: Vec3,
     c1: Vec3,
     c2: Vec3,
@@ -918,17 +329,15 @@ fn shade_triangle(
     let hemi = 0.23 + 0.06 * (normal.y * 0.5 + 0.5);
     let diffuse = fmin(fmax(hemi + 0.62 * diff_key + 0.19 * diff_fill, 0.0), 1.0);
 
-    // Camera-axis view direction ensures exact shading invariance under near-plane clipping
-    // and triangle subdivision while producing clean directional CAD specular & rim highlights.
-    let view_dir = Vec3::new(0.0, 0.0, -1.0);
-    let half_vec = key.add(view_dir).normalize();
-    let ndoth = fmax(normal.dot(half_vec), 0.0);
+    // Pre-normalized half-vector `normalize(key + (0, 0, -1))` avoids sqrt+div per visible face!
+    const HALF_VEC: Vec3 = Vec3::new(-0.251_052_0, 0.305_628_5, -0.918_457_4);
+    let ndoth = fmax(normal.dot(HALF_VEC), 0.0);
     let s2 = ndoth * ndoth;
     let s4 = s2 * s2;
     let s8 = s4 * s4;
     let spec = s8 * s8;
 
-    let ndotv = fmax(normal.dot(view_dir), 0.0);
+    let ndotv = fmax(-normal.z, 0.0);
     let omv = 1.0 - ndotv;
     let rim = (omv * omv * omv) * (0.35 + 0.65 * fmax(normal.y, 0.0));
 
@@ -940,7 +349,7 @@ fn shade_triangle(
 }
 
 #[inline(always)]
-fn part_color(part_index: u32, color_by_part: bool, base_color: [u8; 3]) -> [u8; 3] {
+pub(crate) fn part_color(part_index: u32, color_by_part: bool, base_color: [u8; 3]) -> [u8; 3] {
     if color_by_part {
         PART_PALETTE[(part_index as usize) % PART_PALETTE.len()]
     } else {
@@ -1004,7 +413,6 @@ fn clip_near_plane(
         if a_in != b_in {
             let (lo, hi) = if a[2] <= b[2] { (a, b) } else { (b, a) };
             let denom = hi[2] - lo[2];
-            // Since a_in != b_in, hi[2] >= near_d > lo[2], so denom > 0 in f64.
             let t = if denom > 0.0 {
                 ((near_d - lo[2]) / denom).clamp(0.0, 1.0)
             } else {
@@ -1062,6 +470,235 @@ fn intra_view_threads(allow_parallel: bool, work_items: usize, min_per_thread: u
     avail.min(8).min(max_useful)
 }
 
+/// SoA 4-wide `f64` batch orthographic vertex projection (auto-vectorizes to AVX2/SSE2 FMA
+/// while preserving full `f64` origin-subtraction precision for high-offset coordinates).
+#[allow(clippy::too_many_arguments)]
+fn project_ortho_soa(
+    src: &[[f32; 3]],
+    dst: &mut [[f32; 3]],
+    axis_preset: AxisPreset,
+    ox_w: f64,
+    oy_w: f64,
+    oz_w: f64,
+    hw: f64,
+    hh: f64,
+    px_per_unit: f64,
+    m: [f64; 9],
+) {
+    match axis_preset {
+        AxisPreset::Front => {
+            let mut s_chunks = src.chunks_exact(4);
+            let mut d_chunks = dst.chunks_exact_mut(4);
+            for (sc, dc) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+                let mut dx = [0.0f64; 4];
+                let mut dy = [0.0f64; 4];
+                let mut dz = [0.0f64; 4];
+                for k in 0..4 {
+                    dx[k] = sc[k][0] as f64 - ox_w;
+                    dy[k] = sc[k][1] as f64 - oy_w;
+                    dz[k] = sc[k][2] as f64 - oz_w;
+                }
+                for k in 0..4 {
+                    dc[k] = [
+                        (hw + dx[k] * px_per_unit) as f32,
+                        (hh - dz[k] * px_per_unit) as f32,
+                        (dy[k] * px_per_unit) as f32,
+                    ];
+                }
+            }
+            for (&[vx, vy, vz], out) in s_chunks.remainder().iter().zip(d_chunks.into_remainder()) {
+                *out = [
+                    (hw + (vx as f64 - ox_w) * px_per_unit) as f32,
+                    (hh - (vz as f64 - oz_w) * px_per_unit) as f32,
+                    ((vy as f64 - oy_w) * px_per_unit) as f32,
+                ];
+            }
+        }
+        AxisPreset::Right => {
+            let mut s_chunks = src.chunks_exact(4);
+            let mut d_chunks = dst.chunks_exact_mut(4);
+            for (sc, dc) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+                let mut dx = [0.0f64; 4];
+                let mut dy = [0.0f64; 4];
+                let mut dz = [0.0f64; 4];
+                for k in 0..4 {
+                    dx[k] = sc[k][0] as f64 - ox_w;
+                    dy[k] = sc[k][1] as f64 - oy_w;
+                    dz[k] = sc[k][2] as f64 - oz_w;
+                }
+                for k in 0..4 {
+                    dc[k] = [
+                        (hw + dy[k] * px_per_unit) as f32,
+                        (hh - dz[k] * px_per_unit) as f32,
+                        (-dx[k] * px_per_unit) as f32,
+                    ];
+                }
+            }
+            for (&[vx, vy, vz], out) in s_chunks.remainder().iter().zip(d_chunks.into_remainder()) {
+                *out = [
+                    (hw + (vy as f64 - oy_w) * px_per_unit) as f32,
+                    (hh - (vz as f64 - oz_w) * px_per_unit) as f32,
+                    (-(vx as f64 - ox_w) * px_per_unit) as f32,
+                ];
+            }
+        }
+        AxisPreset::Top => {
+            let mut s_chunks = src.chunks_exact(4);
+            let mut d_chunks = dst.chunks_exact_mut(4);
+            for (sc, dc) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+                let mut dx = [0.0f64; 4];
+                let mut dy = [0.0f64; 4];
+                let mut dz = [0.0f64; 4];
+                for k in 0..4 {
+                    dx[k] = sc[k][0] as f64 - ox_w;
+                    dy[k] = sc[k][1] as f64 - oy_w;
+                    dz[k] = sc[k][2] as f64 - oz_w;
+                }
+                for k in 0..4 {
+                    dc[k] = [
+                        (hw + dx[k] * px_per_unit) as f32,
+                        (hh - dy[k] * px_per_unit) as f32,
+                        (-dz[k] * px_per_unit) as f32,
+                    ];
+                }
+            }
+            for (&[vx, vy, vz], out) in s_chunks.remainder().iter().zip(d_chunks.into_remainder()) {
+                *out = [
+                    (hw + (vx as f64 - ox_w) * px_per_unit) as f32,
+                    (hh - (vy as f64 - oy_w) * px_per_unit) as f32,
+                    (-(vz as f64 - oz_w) * px_per_unit) as f32,
+                ];
+            }
+        }
+        AxisPreset::General => {
+            let [rx, ry, rz, ux, uy, uz, fx, fy, fz] = m;
+            let mut s_chunks = src.chunks_exact(4);
+            let mut d_chunks = dst.chunks_exact_mut(4);
+            for (sc, dc) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+                let mut dx = [0.0f64; 4];
+                let mut dy = [0.0f64; 4];
+                let mut dz = [0.0f64; 4];
+                for k in 0..4 {
+                    dx[k] = sc[k][0] as f64 - ox_w;
+                    dy[k] = sc[k][1] as f64 - oy_w;
+                    dz[k] = sc[k][2] as f64 - oz_w;
+                }
+                let mut ox = [0.0f64; 4];
+                let mut oy = [0.0f64; 4];
+                let mut oz = [0.0f64; 4];
+                for k in 0..4 {
+                    ox[k] = hw + dx[k] * rx + dy[k] * ry + dz[k] * rz;
+                    oy[k] = hh + dx[k] * ux + dy[k] * uy + dz[k] * uz;
+                    oz[k] = dx[k] * fx + dy[k] * fy + dz[k] * fz;
+                }
+                for k in 0..4 {
+                    dc[k] = [ox[k] as f32, oy[k] as f32, oz[k] as f32];
+                }
+            }
+            for (&[vx, vy, vz], out) in s_chunks.remainder().iter().zip(d_chunks.into_remainder()) {
+                let dx = vx as f64 - ox_w;
+                let dy = vy as f64 - oy_w;
+                let dz = vz as f64 - oz_w;
+                *out = [
+                    (hw + dx * rx + dy * ry + dz * rz) as f32,
+                    (hh + dx * ux + dy * uy + dz * uz) as f32,
+                    (dx * fx + dy * fy + dz * fz) as f32,
+                ];
+            }
+        }
+    }
+}
+
+/// SoA 4-wide `f64` batch perspective camera-space vertex projection.
+fn project_persp_soa(
+    src: &[[f32; 3]],
+    dst: &mut [[f32; 3]],
+    ox_w: f64,
+    oy_w: f64,
+    oz_w: f64,
+    m: [f64; 9],
+) {
+    let [rx, ry, rz, ux, uy, uz, fx, fy, fz] = m;
+    let mut s_chunks = src.chunks_exact(4);
+    let mut d_chunks = dst.chunks_exact_mut(4);
+    for (sc, dc) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+        let mut dx = [0.0f64; 4];
+        let mut dy = [0.0f64; 4];
+        let mut dz = [0.0f64; 4];
+        for k in 0..4 {
+            dx[k] = sc[k][0] as f64 - ox_w;
+            dy[k] = sc[k][1] as f64 - oy_w;
+            dz[k] = sc[k][2] as f64 - oz_w;
+        }
+        let mut cx = [0.0f64; 4];
+        let mut cy = [0.0f64; 4];
+        let mut cz = [0.0f64; 4];
+        for k in 0..4 {
+            cx[k] = dx[k] * rx + dy[k] * ry + dz[k] * rz;
+            cy[k] = dx[k] * ux + dy[k] * uy + dz[k] * uz;
+            cz[k] = dx[k] * fx + dy[k] * fy + dz[k] * fz;
+        }
+        for k in 0..4 {
+            dc[k] = [cx[k] as f32, cy[k] as f32, cz[k] as f32];
+        }
+    }
+    for (&[vx, vy, vz], out) in s_chunks.remainder().iter().zip(d_chunks.into_remainder()) {
+        let dx = vx as f64 - ox_w;
+        let dy = vy as f64 - oy_w;
+        let dz = vz as f64 - oz_w;
+        *out = [
+            (dx * rx + dy * ry + dz * rz) as f32,
+            (dx * ux + dy * uy + dz * uz) as f32,
+            (dx * fx + dy * fy + dz * fz) as f32,
+        ];
+    }
+}
+
+#[inline(always)]
+fn vert_block_active(mask: Option<&[u64]>, block_idx: usize) -> bool {
+    match mask {
+        None => true,
+        Some(bits) => (bits[block_idx >> 6] & (1u64 << (block_idx & 63))) != 0,
+    }
+}
+
+#[inline(always)]
+fn quick_quant_area_and_bbox(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    rw: i32,
+    rh: i32,
+    is_rgss4: bool,
+    backface_culling: bool,
+) -> Option<(i32, i32)> {
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || !x2.is_finite()
+        || !y2.is_finite()
+    {
+        return None;
+    }
+    let ix0 = quantize_coord(x0);
+    let iy0 = quantize_coord(y0);
+    let ix1 = quantize_coord(x1);
+    let iy1 = quantize_coord(y1);
+    let ix2 = quantize_coord(x2);
+    let iy2 = quantize_coord(y2);
+    let area_i = (iy1 - iy0) * (ix2 - ix0) - (ix1 - ix0) * (iy2 - iy0);
+    if area_i == 0 || (backface_culling && area_i < 0) {
+        return None;
+    }
+    let (_, _, min_y, max_y) =
+        sample_grid_bbox_fixed(ix0, iy0, ix1, iy1, ix2, iy2, rw, rh, is_rgss4)?;
+    Some((min_y, max_y))
+}
+
 impl PreparedView {
     fn prepare(
         scene: &Scene,
@@ -1073,6 +710,7 @@ impl PreparedView {
         let width = opts.width as usize;
         let height = opts.height as usize;
         let aa_mode = opts.aa_mode;
+        let is_rgss4 = aa_mode == AaMode::Rgss4;
         let tile_out = aa_mode.tile_out();
         let coord_scale = aa_mode.coord_scale();
         let tile_sub = aa_mode.tile_sub();
@@ -1085,92 +723,40 @@ impl PreparedView {
 
         let basis = cam.basis;
         let [ox_w, oy_w, oz_w] = cam.origin;
-
         let half_w = rw as f32 * 0.5;
         let half_h = rh as f32 * 0.5;
 
+        let meshlets_opt = scene.get_or_build_meshlets();
         let v_len = scene.vertices.len();
-        let mut proj_verts = vec![[0.0f32; 3]; v_len];
         let allow_parallel = max_threads > 1;
         let v_threads = intra_view_threads(allow_parallel, v_len, 32_768).min(max_threads.max(1));
 
-        let persp = match cam.projection {
+        // 1. Cluster Frustum + Normal-Cone Culling & Front-to-Back Ordering (before vertex projection!).
+        let (persp, visible_meshlets, vert_block_mask): (
+            Option<PerspParams>,
+            Option<Vec<u32>>,
+            Option<Vec<u64>>,
+        ) = match cam.projection {
             ResolvedProjection::Orthographic { half_extent } => {
                 let min_dim = (rw.min(rh)) as f64;
                 let px_per_unit = min_dim / (2.0 * half_extent.max(1e-12));
                 if !px_per_unit.is_finite() || px_per_unit <= 0.0 {
                     return Err("Orthographic projection scale overflowed".to_string());
                 }
-                let hw = rw as f64 * 0.5;
-                let hh = rh as f64 * 0.5;
-
-                let project_ortho_chunk = |src: &[[f32; 3]], dst: &mut [[f32; 3]]| match cam.axis_preset {
-                    AxisPreset::Front => {
-                        for (&[vx, vy, vz], out) in src.iter().zip(dst.iter_mut()) {
-                            *out = [
-                                (hw + (vx as f64 - ox_w) * px_per_unit) as f32,
-                                (hh - (vz as f64 - oz_w) * px_per_unit) as f32,
-                                ((vy as f64 - oy_w) * px_per_unit) as f32,
-                            ];
-                        }
-                    }
-                    AxisPreset::Right => {
-                        for (&[vx, vy, vz], out) in src.iter().zip(dst.iter_mut()) {
-                            *out = [
-                                (hw + (vy as f64 - oy_w) * px_per_unit) as f32,
-                                (hh - (vz as f64 - oz_w) * px_per_unit) as f32,
-                                (-(vx as f64 - ox_w) * px_per_unit) as f32,
-                            ];
-                        }
-                    }
-                    AxisPreset::Top => {
-                        for (&[vx, vy, vz], out) in src.iter().zip(dst.iter_mut()) {
-                            *out = [
-                                (hw + (vx as f64 - ox_w) * px_per_unit) as f32,
-                                (hh - (vy as f64 - oy_w) * px_per_unit) as f32,
-                                (-(vz as f64 - oz_w) * px_per_unit) as f32,
-                            ];
-                        }
-                    }
-                    AxisPreset::General => {
-                        let rx = basis.right.x as f64 * px_per_unit;
-                        let ry = basis.right.y as f64 * px_per_unit;
-                        let rz = basis.right.z as f64 * px_per_unit;
-                        let ux = -basis.up.x as f64 * px_per_unit;
-                        let uy = -basis.up.y as f64 * px_per_unit;
-                        let uz = -basis.up.z as f64 * px_per_unit;
-                        let fx = basis.forward.x as f64 * px_per_unit;
-                        let fy = basis.forward.y as f64 * px_per_unit;
-                        let fz = basis.forward.z as f64 * px_per_unit;
-
-                        for (&[vx, vy, vz], out) in src.iter().zip(dst.iter_mut()) {
-                            let dx = vx as f64 - ox_w;
-                            let dy = vy as f64 - oy_w;
-                            let dz = vz as f64 - oz_w;
-                            *out = [
-                                (hw + dx * rx + dy * ry + dz * rz) as f32,
-                                (hh + dx * ux + dy * uy + dz * uz) as f32,
-                                (dx * fx + dy * fy + dz * fz) as f32,
-                            ];
-                        }
-                    }
-                };
-
-                if v_threads <= 1 {
-                    project_ortho_chunk(&scene.vertices, &mut proj_verts);
+                let (vis_m, mask) = if let Some(mi) = meshlets_opt {
+                    let (vm, _surv) = mi.cull_and_sort_ortho(
+                        cam,
+                        px_per_unit,
+                        rw as f64,
+                        rh as f64,
+                        opts.backface_culling,
+                    );
+                    let mask = mi.active_vertex_block_mask(&vm, v_len);
+                    (Some(vm), mask)
                 } else {
-                    let chunk = v_len.div_ceil(v_threads);
-                    thread::scope(|s| {
-                        for (src_c, dst_c) in scene
-                            .vertices
-                            .chunks(chunk)
-                            .zip(proj_verts.chunks_mut(chunk))
-                        {
-                            s.spawn(move || project_ortho_chunk(src_c, dst_c));
-                        }
-                    });
-                }
-                None
+                    (None, None)
+                };
+                (None, vis_m, mask)
             }
             ResolvedProjection::Perspective {
                 tan_half_fov_y,
@@ -1182,53 +768,160 @@ impl PreparedView {
                     return Err("Perspective focal length overflowed f32".to_string());
                 }
                 let fx = fy;
-                let rx = basis.right.x as f64;
-                let ry = basis.right.y as f64;
-                let rz = basis.right.z as f64;
-                let ux = basis.up.x as f64;
-                let uy = basis.up.y as f64;
-                let uz = basis.up.z as f64;
-                let fx_b = basis.forward.x as f64;
-                let fy_b = basis.forward.y as f64;
-                let fz_b = basis.forward.z as f64;
-
-                let project_persp_chunk = |src: &[[f32; 3]], dst: &mut [[f32; 3]]| {
-                    for (&[vx, vy, vz], out) in src.iter().zip(dst.iter_mut()) {
-                        let dx = vx as f64 - ox_w;
-                        let dy = vy as f64 - oy_w;
-                        let dz = vz as f64 - oz_w;
-                        *out = [
-                            (dx * rx + dy * ry + dz * rz) as f32,
-                            (dx * ux + dy * uy + dz * uz) as f32,
-                            (dx * fx_b + dy * fy_b + dz * fz_b) as f32,
-                        ];
-                    }
-                };
-
-                if v_threads <= 1 {
-                    project_persp_chunk(&scene.vertices, &mut proj_verts);
+                let (vis_m, mask) = if let Some(mi) = meshlets_opt {
+                    let (vm, _surv) = mi.cull_and_sort_persp(
+                        cam,
+                        fx as f64,
+                        fy as f64,
+                        half_w as f64,
+                        half_h as f64,
+                        near as f64,
+                        opts.backface_culling,
+                    );
+                    let mask = mi.active_vertex_block_mask(&vm, v_len);
+                    (Some(vm), mask)
                 } else {
-                    let chunk = v_len.div_ceil(v_threads);
-                    thread::scope(|s| {
-                        for (src_c, dst_c) in scene
-                            .vertices
-                            .chunks(chunk)
-                            .zip(proj_verts.chunks_mut(chunk))
-                        {
-                            s.spawn(move || project_persp_chunk(src_c, dst_c));
-                        }
-                    });
-                }
-                Some(PerspParams {
-                    fx,
-                    fy,
-                    half_w,
-                    half_h,
-                    near,
-                })
+                    (None, None)
+                };
+                (
+                    Some(PerspParams {
+                        fx,
+                        fy,
+                        half_w,
+                        half_h,
+                        near,
+                    }),
+                    vis_m,
+                    mask,
+                )
             }
         };
 
+        // 2. SoA 4-wide Vertex Projection (skipping culled 1024-vertex blocks when mask is active).
+        let mut proj_verts = vec![[0.0f32; 3]; v_len];
+        let mask_slice = vert_block_mask.as_deref();
+        match cam.projection {
+            ResolvedProjection::Orthographic { half_extent } => {
+                let min_dim = (rw.min(rh)) as f64;
+                let px_per_unit = min_dim / (2.0 * half_extent.max(1e-12));
+                let hw = rw as f64 * 0.5;
+                let hh = rh as f64 * 0.5;
+                let m = [
+                    basis.right.x as f64 * px_per_unit,
+                    basis.right.y as f64 * px_per_unit,
+                    basis.right.z as f64 * px_per_unit,
+                    -basis.up.x as f64 * px_per_unit,
+                    -basis.up.y as f64 * px_per_unit,
+                    -basis.up.z as f64 * px_per_unit,
+                    basis.forward.x as f64 * px_per_unit,
+                    basis.forward.y as f64 * px_per_unit,
+                    basis.forward.z as f64 * px_per_unit,
+                ];
+                let project_range = |start_block: usize, src: &[[f32; 3]], dst: &mut [[f32; 3]]| {
+                    if mask_slice.is_none() {
+                        project_ortho_soa(
+                            src,
+                            dst,
+                            cam.axis_preset,
+                            ox_w,
+                            oy_w,
+                            oz_w,
+                            hw,
+                            hh,
+                            px_per_unit,
+                            m,
+                        );
+                    } else {
+                        for (bi, (sb, db)) in src
+                            .chunks(VERT_BLOCK_SIZE)
+                            .zip(dst.chunks_mut(VERT_BLOCK_SIZE))
+                            .enumerate()
+                        {
+                            if vert_block_active(mask_slice, start_block + bi) {
+                                project_ortho_soa(
+                                    sb,
+                                    db,
+                                    cam.axis_preset,
+                                    ox_w,
+                                    oy_w,
+                                    oz_w,
+                                    hw,
+                                    hh,
+                                    px_per_unit,
+                                    m,
+                                );
+                            }
+                        }
+                    }
+                };
+                if v_threads <= 1 {
+                    project_range(0, &scene.vertices, &mut proj_verts);
+                } else {
+                    let blocks_total = v_len.div_ceil(VERT_BLOCK_SIZE);
+                    let blocks_per_t = blocks_total.div_ceil(v_threads);
+                    let chunk = blocks_per_t * VERT_BLOCK_SIZE;
+                    thread::scope(|s| {
+                        for (ti, (src_c, dst_c)) in scene
+                            .vertices
+                            .chunks(chunk)
+                            .zip(proj_verts.chunks_mut(chunk))
+                            .enumerate()
+                        {
+                            let sb = ti * blocks_per_t;
+                            s.spawn(move || project_range(sb, src_c, dst_c));
+                        }
+                    });
+                }
+            }
+            ResolvedProjection::Perspective { .. } => {
+                let m = [
+                    basis.right.x as f64,
+                    basis.right.y as f64,
+                    basis.right.z as f64,
+                    basis.up.x as f64,
+                    basis.up.y as f64,
+                    basis.up.z as f64,
+                    basis.forward.x as f64,
+                    basis.forward.y as f64,
+                    basis.forward.z as f64,
+                ];
+                let project_range = |start_block: usize, src: &[[f32; 3]], dst: &mut [[f32; 3]]| {
+                    if mask_slice.is_none() {
+                        project_persp_soa(src, dst, ox_w, oy_w, oz_w, m);
+                    } else {
+                        for (bi, (sb, db)) in src
+                            .chunks(VERT_BLOCK_SIZE)
+                            .zip(dst.chunks_mut(VERT_BLOCK_SIZE))
+                            .enumerate()
+                        {
+                            if vert_block_active(mask_slice, start_block + bi) {
+                                project_persp_soa(sb, db, ox_w, oy_w, oz_w, m);
+                            }
+                        }
+                    }
+                };
+                if v_threads <= 1 {
+                    project_range(0, &scene.vertices, &mut proj_verts);
+                } else {
+                    let blocks_total = v_len.div_ceil(VERT_BLOCK_SIZE);
+                    let blocks_per_t = blocks_total.div_ceil(v_threads);
+                    let chunk = blocks_per_t * VERT_BLOCK_SIZE;
+                    thread::scope(|s| {
+                        for (ti, (src_c, dst_c)) in scene
+                            .vertices
+                            .chunks(chunk)
+                            .zip(proj_verts.chunks_mut(chunk))
+                            .enumerate()
+                        {
+                            let sb = ti * blocks_per_t;
+                            s.spawn(move || project_range(sb, src_c, dst_c));
+                        }
+                    });
+                }
+            }
+        }
+
+        // 3. Band Binning in Front-to-Back Cluster Order + Guard-Band 2D Clipping when needed.
         let rw_i = rw as i32;
         let rh_i = rh as i32;
         let tile_sub_i = tile_sub as i32;
@@ -1239,12 +932,24 @@ impl PreparedView {
             .map(|p| (p.tri_end, p.part_index))
             .collect();
 
-        let mut enter_counts = vec![0usize; num_bands];
-        let mut clipped_tris: Vec<ClippedTri> = Vec::new();
-        let enter_tris: Vec<TriRef>;
-
-        let t_len = scene.indices.len();
-        let t_threads = intra_view_threads(allow_parallel, t_len, 32_768).min(max_threads.max(1));
+        let lookup_part_at = |tri_idx: usize, cached_pos: &mut usize| -> u32 {
+            if !opts.color_by_part || part_ends.is_empty() {
+                return 0;
+            }
+            if part_ends.len() == 1 {
+                return part_ends[0].1;
+            }
+            let pos = *cached_pos;
+            if pos < part_ends.len() {
+                let start = if pos == 0 { 0 } else { part_ends[pos - 1].0 };
+                if tri_idx >= start && tri_idx < part_ends[pos].0 {
+                    return part_ends[pos].1;
+                }
+            }
+            let new_pos = part_ends.partition_point(|&(end, _)| end <= tri_idx);
+            *cached_pos = new_pos;
+            part_ends.get(new_pos).map_or(0, |&(_, p)| p)
+        };
 
         let emit_strip_entries = |tref: TriRef,
                                   b0: usize,
@@ -1272,33 +977,152 @@ impl PreparedView {
             }
         };
 
-        match persp {
-            None => {
-                let bin_ortho_range = |start: usize, end: usize| -> Result<(Vec<usize>, Vec<BinEntry>), String> {
-                    let mut local_counts = vec![0usize; num_bands];
-                    let est_cap = if opts.backface_culling {
-                        (end - start) / 2
-                    } else {
-                        end - start
-                    };
-                    let mut local_entries = Vec::with_capacity(est_cap.min(1_048_576));
-                    for tri_idx in start..end {
-                        let [i0, i1, i2] = scene.indices[tri_idx];
-                        let p0 = proj_verts[i0 as usize];
-                        let p1 = proj_verts[i1 as usize];
-                        let p2 = proj_verts[i2 as usize];
-
-                        let area = signed_area2(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]);
-                        if !area.is_finite()
-                            || area.abs() <= 1e-9
-                            || (opts.backface_culling && area < 0.0)
-                        {
-                            continue;
+        // Helper to emit a single triangle (ortho or perspective) into local band counts/entries,
+        // automatically handling perspective near-plane clipping and 2D guard-band clipping.
+        let process_triangle = |tri_idx: usize,
+                                part_cursor: &mut usize,
+                                local_counts: &mut [usize],
+                                local_entries: &mut Vec<BinEntry>,
+                                local_clipped: &mut Vec<ClippedTri>|
+         -> Result<(), String> {
+            let [i0, i1, i2] = scene.indices[tri_idx];
+            match persp {
+                None => {
+                    let p0 = proj_verts[i0 as usize];
+                    let p1 = proj_verts[i1 as usize];
+                    let p2 = proj_verts[i2 as usize];
+                    if exceeds_guard_band(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i) {
+                        let base = part_color(
+                            lookup_part_at(tri_idx, part_cursor),
+                            opts.color_by_part,
+                            opts.base_color,
+                        );
+                        let c0 = Vec3::new(p0[0], -p0[1], p0[2]);
+                        let c1 = Vec3::new(p1[0], -p1[1], p1[2]);
+                        let c2 = Vec3::new(p2[0], -p2[1], p2[2]);
+                        let Some(color) = shade_triangle(c0, c1, c2, base, false) else {
+                            return Ok(());
+                        };
+                        let (nc, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
+                        for &(a, b, c) in gtris.iter().take(nc) {
+                            let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                                a[0], a[1], b[0], b[1], c[0], c[1], rw_i, rh_i, is_rgss4,
+                                opts.backface_culling,
+                            ) else {
+                                continue;
+                            };
+                            let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                            let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                            let ci = local_clipped.len();
+                            local_clipped.push(ClippedTri {
+                                v0: a,
+                                v1: b,
+                                v2: c,
+                                color,
+                            });
+                            emit_strip_entries(
+                                TriRef::clipped(ci)?,
+                                b0,
+                                b1,
+                                local_counts,
+                                local_entries,
+                            );
                         }
-                        let Some((_, _, min_y, max_y)) = sample_grid_bbox(
-                            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, aa_mode,
+                        return Ok(());
+                    }
+                    let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                        p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                        opts.backface_culling,
+                    ) else {
+                        return Ok(());
+                    };
+                    let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                    let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                    emit_strip_entries(
+                        TriRef::original(tri_idx)?,
+                        b0,
+                        b1,
+                        local_counts,
+                        local_entries,
+                    );
+                }
+                Some(pp) => {
+                    let c0 = proj_verts[i0 as usize];
+                    let c1 = proj_verts[i1 as usize];
+                    let c2 = proj_verts[i2 as usize];
+                    let in0 = c0[2] >= pp.near;
+                    let in1 = c1[2] >= pp.near;
+                    let in2 = c2[2] >= pp.near;
+                    if !in0 && !in1 && !in2 {
+                        return Ok(());
+                    }
+                    if in0 && in1 && in2 {
+                        let inv0 = 1.0 / c0[2];
+                        let inv1 = 1.0 / c1[2];
+                        let inv2 = 1.0 / c2[2];
+                        let p0 = [
+                            pp.half_w + c0[0] * pp.fx * inv0,
+                            pp.half_h - c0[1] * pp.fy * inv0,
+                            -inv0,
+                        ];
+                        let p1 = [
+                            pp.half_w + c1[0] * pp.fx * inv1,
+                            pp.half_h - c1[1] * pp.fy * inv1,
+                            -inv1,
+                        ];
+                        let p2 = [
+                            pp.half_w + c2[0] * pp.fx * inv2,
+                            pp.half_h - c2[1] * pp.fy * inv2,
+                            -inv2,
+                        ];
+                        if exceeds_guard_band(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i)
+                        {
+                            let base = part_color(
+                                lookup_part_at(tri_idx, part_cursor),
+                                opts.color_by_part,
+                                opts.base_color,
+                            );
+                            let Some(color) = shade_triangle(
+                                Vec3::from_array(c0),
+                                Vec3::from_array(c1),
+                                Vec3::from_array(c2),
+                                base,
+                                true,
+                            ) else {
+                                return Ok(());
+                            };
+                            let (nc, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
+                            for &(a, b, c) in gtris.iter().take(nc) {
+                                let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                                    a[0], a[1], b[0], b[1], c[0], c[1], rw_i, rh_i, is_rgss4,
+                                    opts.backface_culling,
+                                ) else {
+                                    continue;
+                                };
+                                let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                                let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                                let ci = local_clipped.len();
+                                local_clipped.push(ClippedTri {
+                                    v0: a,
+                                    v1: b,
+                                    v2: c,
+                                    color,
+                                });
+                                emit_strip_entries(
+                                    TriRef::clipped(ci)?,
+                                    b0,
+                                    b1,
+                                    local_counts,
+                                    local_entries,
+                                );
+                            }
+                            return Ok(());
+                        }
+                        let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                            opts.backface_culling,
                         ) else {
-                            continue;
+                            return Ok(());
                         };
                         let b0 = (min_y / tile_sub_i).min(max_band) as usize;
                         let b1 = (max_y / tile_sub_i).min(max_band) as usize;
@@ -1306,183 +1130,76 @@ impl PreparedView {
                             TriRef::original(tri_idx)?,
                             b0,
                             b1,
-                            &mut local_counts,
-                            &mut local_entries,
+                            local_counts,
+                            local_entries,
                         );
-                    }
-                    Ok((local_counts, local_entries))
-                };
-
-                if t_threads <= 1 {
-                    let (local_counts, local_entries) = bin_ortho_range(0, t_len)?;
-                    enter_counts = local_counts;
-                    let mut enter_offsets_tmp = Vec::with_capacity(num_bands + 1);
-                    let mut total = 0usize;
-                    enter_offsets_tmp.push(0);
-                    for &c in &enter_counts {
-                        total += c;
-                        enter_offsets_tmp.push(total);
-                    }
-                    let mut tris = vec![TriRef(0); total];
-                    let mut cursors = enter_offsets_tmp[..num_bands].to_vec();
-                    for e in local_entries {
-                        let cur = &mut cursors[e.band as usize];
-                        tris[*cur] = e.tref;
-                        *cur += 1;
-                    }
-                    enter_tris = tris;
-                } else {
-                    let chunk = t_len.div_ceil(t_threads);
-                    let partials: Vec<Result<(Vec<usize>, Vec<BinEntry>), String>> = thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(t_threads);
-                        let mut start = 0;
-                        while start < t_len {
-                            let end = (start + chunk).min(t_len);
-                            handles.push(s.spawn(move || bin_ortho_range(start, end)));
-                            start = end;
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join()
-                                    .map_err(|_| "Ortho binning thread panicked".to_string())?
-                            })
-                            .collect()
-                    });
-                    let mut chunks_out = Vec::with_capacity(partials.len());
-                    for p in partials {
-                        let (lc, le) = p?;
-                        for (dst, &src) in enter_counts.iter_mut().zip(lc.iter()) {
-                            *dst += src;
-                        }
-                        chunks_out.push(le);
-                    }
-                    let mut total = 0usize;
-                    let mut cursors = Vec::with_capacity(num_bands);
-                    for &c in &enter_counts {
-                        cursors.push(total);
-                        total += c;
-                    }
-                    let mut tris = vec![TriRef(0); total];
-                    for local_entries in chunks_out {
-                        for e in local_entries {
-                            let cur = &mut cursors[e.band as usize];
-                            tris[*cur] = e.tref;
-                            *cur += 1;
-                        }
-                    }
-                    enter_tris = tris;
-                }
-            }
-            Some(pp) => {
-                let lookup_part_at = |tri_idx: usize, cached_pos: &mut usize| -> u32 {
-                    if !opts.color_by_part || part_ends.is_empty() {
-                        return 0;
-                    }
-                    if *cached_pos < part_ends.len() && tri_idx < part_ends[*cached_pos].0 {
-                        return part_ends[*cached_pos].1;
-                    }
-                    let pos = part_ends.partition_point(|&(end, _)| end <= tri_idx);
-                    *cached_pos = pos;
-                    part_ends.get(pos).map_or(0, |&(_, p)| p)
-                };
-
-                let bin_persp_range = |start: usize, end: usize| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
-                    let mut local_counts = vec![0usize; num_bands];
-                    let est_cap = if opts.backface_culling {
-                        (end - start) / 2
                     } else {
-                        end - start
-                    };
-                    let mut local_entries = Vec::with_capacity(est_cap.min(1_048_576));
-                    let mut local_clipped: Vec<ClippedTri> = Vec::new();
-                    let mut part_cursor = 0usize;
-
-                    for tri_idx in start..end {
-                        let [i0, i1, i2] = scene.indices[tri_idx];
-                        let c0 = proj_verts[i0 as usize];
-                        let c1 = proj_verts[i1 as usize];
-                        let c2 = proj_verts[i2 as usize];
-
-                        let in0 = c0[2] >= pp.near;
-                        let in1 = c1[2] >= pp.near;
-                        let in2 = c2[2] >= pp.near;
-                        if !in0 && !in1 && !in2 {
-                            continue;
-                        }
-                        if in0 && in1 && in2 {
-                            let inv0 = 1.0 / c0[2];
-                            let inv1 = 1.0 / c1[2];
-                            let inv2 = 1.0 / c2[2];
-                            let x0 = pp.half_w + c0[0] * pp.fx * inv0;
-                            let y0 = pp.half_h - c0[1] * pp.fy * inv0;
-                            let x1 = pp.half_w + c1[0] * pp.fx * inv1;
-                            let y1 = pp.half_h - c1[1] * pp.fy * inv1;
-                            let x2 = pp.half_w + c2[0] * pp.fx * inv2;
-                            let y2 = pp.half_h - c2[1] * pp.fy * inv2;
-
-                            let area = signed_area2(x0, y0, x1, y1, x2, y2);
-                            if !area.is_finite()
-                                || area.abs() <= 1e-9
-                                || (opts.backface_culling && area < 0.0)
-                            {
+                        let base = part_color(
+                            lookup_part_at(tri_idx, part_cursor),
+                            opts.color_by_part,
+                            opts.base_color,
+                        );
+                        let v0 = Vec3::from_array(c0);
+                        let v1 = Vec3::from_array(c1);
+                        let v2 = Vec3::from_array(c2);
+                        let Some(color) = shade_triangle(v0, v1, v2, base, true) else {
+                            return Ok(());
+                        };
+                        let (n_clipped, tris) = clip_near_plane(v0, v1, v2, pp.near);
+                        for &(a, b, c) in tris.iter().take(n_clipped) {
+                            let inv0 = 1.0 / a.z;
+                            let inv1 = 1.0 / b.z;
+                            let inv2 = 1.0 / c.z;
+                            if !inv0.is_finite() || !inv1.is_finite() || !inv2.is_finite() {
                                 continue;
                             }
-                            let Some((_, _, min_y, max_y)) =
-                                sample_grid_bbox(x0, y0, x1, y1, x2, y2, rw_i, rh_i, aa_mode)
-                            else {
-                                continue;
-                            };
-                            let b0 = (min_y / tile_sub_i).min(max_band) as usize;
-                            let b1 = (max_y / tile_sub_i).min(max_band) as usize;
-                            emit_strip_entries(
-                                TriRef::original(tri_idx)?,
-                                b0,
-                                b1,
-                                &mut local_counts,
-                                &mut local_entries,
-                            );
-                        } else {
-                            let p_idx = lookup_part_at(tri_idx, &mut part_cursor);
-                            let base = part_color(p_idx, opts.color_by_part, opts.base_color);
-                            let v0 = Vec3::from_array(c0);
-                            let v1 = Vec3::from_array(c1);
-                            let v2 = Vec3::from_array(c2);
-                            let Some(color) = shade_triangle(v0, v1, v2, base, true) else {
-                                continue;
-                            };
-                            let (n_clipped, tris) = clip_near_plane(v0, v1, v2, pp.near);
-                            for &(a, b, c) in tris.iter().take(n_clipped) {
-                                let inv0 = 1.0 / a.z;
-                                let inv1 = 1.0 / b.z;
-                                let inv2 = 1.0 / c.z;
-                                if !inv0.is_finite() || !inv1.is_finite() || !inv2.is_finite() {
-                                    continue;
+                            let p0 = [
+                                pp.half_w + a.x * pp.fx * inv0,
+                                pp.half_h - a.y * pp.fy * inv0,
+                                -inv0,
+                            ];
+                            let p1 = [
+                                pp.half_w + b.x * pp.fx * inv1,
+                                pp.half_h - b.y * pp.fy * inv1,
+                                -inv1,
+                            ];
+                            let p2 = [
+                                pp.half_w + c.x * pp.fx * inv2,
+                                pp.half_h - c.y * pp.fy * inv2,
+                                -inv2,
+                            ];
+                            if exceeds_guard_band(
+                                p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i,
+                            ) {
+                                let (ng, gtris) = guard_band_clip_2d(p0, p1, p2, rw_i, rh_i);
+                                for &(ga, gb, gc) in gtris.iter().take(ng) {
+                                    let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                                        ga[0], ga[1], gb[0], gb[1], gc[0], gc[1], rw_i, rh_i,
+                                        is_rgss4, opts.backface_culling,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let b0 = (min_y / tile_sub_i).min(max_band) as usize;
+                                    let b1 = (max_y / tile_sub_i).min(max_band) as usize;
+                                    let ci = local_clipped.len();
+                                    local_clipped.push(ClippedTri {
+                                        v0: ga,
+                                        v1: gb,
+                                        v2: gc,
+                                        color,
+                                    });
+                                    emit_strip_entries(
+                                        TriRef::clipped(ci)?,
+                                        b0,
+                                        b1,
+                                        local_counts,
+                                        local_entries,
+                                    );
                                 }
-                                let p0 = [
-                                    pp.half_w + a.x * pp.fx * inv0,
-                                    pp.half_h - a.y * pp.fy * inv0,
-                                    -inv0,
-                                ];
-                                let p1 = [
-                                    pp.half_w + b.x * pp.fx * inv1,
-                                    pp.half_h - b.y * pp.fy * inv1,
-                                    -inv1,
-                                ];
-                                let p2 = [
-                                    pp.half_w + c.x * pp.fx * inv2,
-                                    pp.half_h - c.y * pp.fy * inv2,
-                                    -inv2,
-                                ];
-                                let area = signed_area2(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]);
-                                if !area.is_finite()
-                                    || area.abs() <= 1e-9
-                                    || (opts.backface_culling && area < 0.0)
-                                {
-                                    continue;
-                                }
-                                let Some((_, _, min_y, max_y)) = sample_grid_bbox(
-                                    p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, aa_mode,
+                            } else {
+                                let Some((min_y, max_y)) = quick_quant_area_and_bbox(
+                                    p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], rw_i, rh_i, is_rgss4,
+                                    opts.backface_culling,
                                 ) else {
                                     continue;
                                 };
@@ -1499,82 +1216,215 @@ impl PreparedView {
                                     TriRef::clipped(ci)?,
                                     b0,
                                     b1,
-                                    &mut local_counts,
-                                    &mut local_entries,
+                                    local_counts,
+                                    local_entries,
                                 );
                             }
                         }
                     }
-                    Ok((local_counts, local_entries, local_clipped))
-                };
+                }
+            }
+            Ok(())
+        };
 
-                if t_threads <= 1 {
-                    let (local_counts, local_entries, local_clipped) = bin_persp_range(0, t_len)?;
-                    enter_counts = local_counts;
-                    clipped_tris = local_clipped;
-                    let mut total = 0usize;
-                    let mut cursors = Vec::with_capacity(num_bands);
-                    for &c in &enter_counts {
-                        cursors.push(total);
-                        total += c;
+        let mut enter_counts = vec![0usize; num_bands];
+        let mut clipped_tris: Vec<ClippedTri> = Vec::new();
+        let enter_tris: Vec<TriRef>;
+
+        if let (Some(mi), Some(ref vis_m)) = (meshlets_opt, visible_meshlets) {
+            let m_len = vis_m.len();
+            let t_threads = intra_view_threads(allow_parallel, m_len, 256).min(max_threads.max(1));
+
+            let bin_meshlet_slice = |slice: &[u32]| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
+                let mut local_counts = vec![0usize; num_bands];
+                let mut local_entries = Vec::with_capacity((slice.len() * 64).min(1_048_576));
+                let mut local_clipped = Vec::new();
+                let mut part_cursor = 0usize;
+                for &m_idx in slice {
+                    let m = &mi.meshlets[m_idx as usize];
+                    let start = m.tri_start as usize;
+                    let end = start + m.tri_count as usize;
+                    if mi.tri_order.is_empty() {
+                        for tri_idx in start..end {
+                            process_triangle(
+                                tri_idx,
+                                &mut part_cursor,
+                                &mut local_counts,
+                                &mut local_entries,
+                                &mut local_clipped,
+                            )?;
+                        }
+                    } else {
+                        for &tri_idx in &mi.tri_order[start..end] {
+                            process_triangle(
+                                tri_idx as usize,
+                                &mut part_cursor,
+                                &mut local_counts,
+                                &mut local_entries,
+                                &mut local_clipped,
+                            )?;
+                        }
                     }
-                    let mut tris = vec![TriRef(0); total];
+                }
+                Ok((local_counts, local_entries, local_clipped))
+            };
+
+            if t_threads <= 1 {
+                let (lc, le, lclip) = bin_meshlet_slice(vis_m)?;
+                enter_counts = lc;
+                clipped_tris = lclip;
+                let mut total = 0usize;
+                let mut cursors = Vec::with_capacity(num_bands);
+                for &c in &enter_counts {
+                    cursors.push(total);
+                    total += c;
+                }
+                let mut tris = vec![TriRef(0); total];
+                for e in le {
+                    let cur = &mut cursors[e.band as usize];
+                    tris[*cur] = e.tref;
+                    *cur += 1;
+                }
+                enter_tris = tris;
+            } else {
+                let chunk = m_len.div_ceil(t_threads);
+                let partials: Vec<Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String>> =
+                    thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(t_threads);
+                        for sl in vis_m.chunks(chunk) {
+                            handles.push(s.spawn(move || bin_meshlet_slice(sl)));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .map_err(|_| "Meshlet binning thread panicked".to_string())?
+                            })
+                            .collect()
+                    });
+                let mut chunks_out = Vec::with_capacity(partials.len());
+                for p in partials {
+                    let (lc, le, lclip) = p?;
+                    for (dst, &src) in enter_counts.iter_mut().zip(lc.iter()) {
+                        *dst += src;
+                    }
+                    let clip_base = clipped_tris.len();
+                    clipped_tris.extend(lclip);
+                    chunks_out.push((le, clip_base));
+                }
+                let mut total = 0usize;
+                let mut cursors = Vec::with_capacity(num_bands);
+                for &c in &enter_counts {
+                    cursors.push(total);
+                    total += c;
+                }
+                let mut tris = vec![TriRef(0); total];
+                for (local_entries, clip_base) in chunks_out {
                     for e in local_entries {
+                        let tref = if e.tref.is_clipped() {
+                            TriRef::clipped(clip_base + e.tref.index())?
+                        } else {
+                            e.tref
+                        };
                         let cur = &mut cursors[e.band as usize];
-                        tris[*cur] = e.tref;
+                        tris[*cur] = tref;
                         *cur += 1;
                     }
-                    enter_tris = tris;
-                } else {
-                    let chunk = t_len.div_ceil(t_threads);
-                    let partials: Vec<Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String>> =
-                        thread::scope(|s| {
-                            let mut handles = Vec::with_capacity(t_threads);
-                            let mut start = 0;
-                            while start < t_len {
-                                let end = (start + chunk).min(t_len);
-                                handles.push(s.spawn(move || bin_persp_range(start, end)));
-                                start = end;
-                            }
-                            handles
-                                .into_iter()
-                                .map(|h| {
-                                    h.join()
-                                        .map_err(|_| "Persp binning thread panicked".to_string())?
-                                })
-                                .collect()
-                        });
-                    let mut chunks_out = Vec::with_capacity(partials.len());
-                    for p in partials {
-                        let (lc, le, lclip) = p?;
-                        for (dst, &src) in enter_counts.iter_mut().zip(lc.iter()) {
-                            *dst += src;
-                        }
-                        let clip_base = clipped_tris.len();
-                        clipped_tris.extend(lclip);
-                        chunks_out.push((le, clip_base));
-                    }
-                    let mut total = 0usize;
-                    let mut cursors = Vec::with_capacity(num_bands);
-                    for &c in &enter_counts {
-                        cursors.push(total);
-                        total += c;
-                    }
-                    let mut tris = vec![TriRef(0); total];
-                    for (local_entries, clip_base) in chunks_out {
-                        for e in local_entries {
-                            let tref = if e.tref.is_clipped() {
-                                TriRef::clipped(clip_base + e.tref.index())?
-                            } else {
-                                e.tref
-                            };
-                            let cur = &mut cursors[e.band as usize];
-                            tris[*cur] = tref;
-                            *cur += 1;
-                        }
-                    }
-                    enter_tris = tris;
                 }
+                enter_tris = tris;
+            }
+        } else {
+            let t_len = scene.indices.len();
+            let t_threads = intra_view_threads(allow_parallel, t_len, 32_768).min(max_threads.max(1));
+
+            let bin_range = |start: usize, end: usize| -> Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String> {
+                let mut local_counts = vec![0usize; num_bands];
+                let est_cap = if opts.backface_culling {
+                    (end - start) / 2
+                } else {
+                    end - start
+                };
+                let mut local_entries = Vec::with_capacity(est_cap.min(1_048_576));
+                let mut local_clipped = Vec::new();
+                let mut part_cursor = 0usize;
+                for tri_idx in start..end {
+                    process_triangle(
+                        tri_idx,
+                        &mut part_cursor,
+                        &mut local_counts,
+                        &mut local_entries,
+                        &mut local_clipped,
+                    )?;
+                }
+                Ok((local_counts, local_entries, local_clipped))
+            };
+
+            if t_threads <= 1 {
+                let (lc, le, lclip) = bin_range(0, t_len)?;
+                enter_counts = lc;
+                clipped_tris = lclip;
+                let mut total = 0usize;
+                let mut cursors = Vec::with_capacity(num_bands);
+                for &c in &enter_counts {
+                    cursors.push(total);
+                    total += c;
+                }
+                let mut tris = vec![TriRef(0); total];
+                for e in le {
+                    let cur = &mut cursors[e.band as usize];
+                    tris[*cur] = e.tref;
+                    *cur += 1;
+                }
+                enter_tris = tris;
+            } else {
+                let chunk = t_len.div_ceil(t_threads);
+                let partials: Vec<Result<(Vec<usize>, Vec<BinEntry>, Vec<ClippedTri>), String>> =
+                    thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(t_threads);
+                        let mut start = 0;
+                        while start < t_len {
+                            let end = (start + chunk).min(t_len);
+                            handles.push(s.spawn(move || bin_range(start, end)));
+                            start = end;
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join()
+                                    .map_err(|_| "Range binning thread panicked".to_string())?
+                            })
+                            .collect()
+                    });
+                let mut chunks_out = Vec::with_capacity(partials.len());
+                for p in partials {
+                    let (lc, le, lclip) = p?;
+                    for (dst, &src) in enter_counts.iter_mut().zip(lc.iter()) {
+                        *dst += src;
+                    }
+                    let clip_base = clipped_tris.len();
+                    clipped_tris.extend(lclip);
+                    chunks_out.push((le, clip_base));
+                }
+                let mut total = 0usize;
+                let mut cursors = Vec::with_capacity(num_bands);
+                for &c in &enter_counts {
+                    cursors.push(total);
+                    total += c;
+                }
+                let mut tris = vec![TriRef(0); total];
+                for (local_entries, clip_base) in chunks_out {
+                    for e in local_entries {
+                        let tref = if e.tref.is_clipped() {
+                            TriRef::clipped(clip_base + e.tref.index())?
+                        } else {
+                            e.tref
+                        };
+                        let cur = &mut cursors[e.band as usize];
+                        tris[*cur] = tref;
+                        *cur += 1;
+                    }
+                }
+                enter_tris = tris;
             }
         }
 
@@ -1640,12 +1490,65 @@ impl PreparedView {
             .map_or(0, |&(_, part_idx)| part_idx)
     }
 
-    fn build_setup(&self, scene: &Scene, tref: TriRef, part_cursor: &mut usize) -> Option<TriSetup> {
+    /// Deferred Visibility Buffer shader: evaluated ONLY for triangles that actually survive Z-test!
+    #[inline]
+    fn shade_vis_id(&self, scene: &Scene, vis_id: u32, part_cursor: &mut usize) -> u32 {
+        let tref = TriRef(vis_id);
+        if tref.is_clipped() {
+            return self.clipped_tris[tref.index()].color;
+        }
+        let tri_idx = tref.index();
+        let [i0, i1, i2] = scene.indices[tri_idx];
+        let base = part_color(
+            self.lookup_part_cached(tri_idx, part_cursor),
+            self.color_by_part,
+            self.base_color,
+        );
+        let shaded = match self.persp {
+            None => {
+                let p0 = self.proj_verts[i0 as usize];
+                let p1 = self.proj_verts[i1 as usize];
+                let p2 = self.proj_verts[i2 as usize];
+                shade_triangle(
+                    Vec3::new(p0[0], -p0[1], p0[2]),
+                    Vec3::new(p1[0], -p1[1], p1[2]),
+                    Vec3::new(p2[0], -p2[1], p2[2]),
+                    base,
+                    false,
+                )
+            }
+            Some(_) => {
+                let c0 = self.proj_verts[i0 as usize];
+                let c1 = self.proj_verts[i1 as usize];
+                let c2 = self.proj_verts[i2 as usize];
+                shade_triangle(
+                    Vec3::from_array(c0),
+                    Vec3::from_array(c1),
+                    Vec3::from_array(c2),
+                    base,
+                    true,
+                )
+            }
+        };
+        shaded.unwrap_or_else(|| {
+            pack_rgb([
+                (base[0] as f32 * 0.5) as u8,
+                (base[1] as f32 * 0.5) as u8,
+                (base[2] as f32 * 0.5) as u8,
+            ])
+        })
+    }
+
+    /// Build compact 80-byte `TriSetup` WITHOUT shading (Visibility Buffer defers shading!).
+    #[inline]
+    fn build_setup(&self, scene: &Scene, tref: TriRef) -> Option<TriSetup> {
         let rw_i = self.rw as i32;
         let rh_i = self.rh as i32;
+        let is_rgss4 = self.aa_mode == AaMode::Rgss4;
         if tref.is_clipped() {
             let ct = &self.clipped_tris[tref.index()];
             return TriSetup::build(
+                tref,
                 ct.v0[0],
                 ct.v0[1],
                 ct.v0[2],
@@ -1655,31 +1558,22 @@ impl PreparedView {
                 ct.v2[0],
                 ct.v2[1],
                 ct.v2[2],
-                ct.color,
                 rw_i,
                 rh_i,
-                self.aa_mode,
+                is_rgss4,
                 self.backface_culling,
             );
         }
 
         let tri_idx = tref.index();
         let [i0, i1, i2] = scene.indices[tri_idx];
-        let base = part_color(
-            self.lookup_part_cached(tri_idx, part_cursor),
-            self.color_by_part,
-            self.base_color,
-        );
         match self.persp {
             None => {
                 let p0 = self.proj_verts[i0 as usize];
                 let p1 = self.proj_verts[i1 as usize];
                 let p2 = self.proj_verts[i2 as usize];
-                let c0 = Vec3::new(p0[0], -p0[1], p0[2]);
-                let c1 = Vec3::new(p1[0], -p1[1], p1[2]);
-                let c2 = Vec3::new(p2[0], -p2[1], p2[2]);
-                let color = shade_triangle(c0, c1, c2, base, false)?;
                 TriSetup::build(
+                    tref,
                     p0[0],
                     p0[1],
                     p0[2],
@@ -1689,10 +1583,9 @@ impl PreparedView {
                     p2[0],
                     p2[1],
                     p2[2],
-                    color,
                     rw_i,
                     rh_i,
-                    self.aa_mode,
+                    is_rgss4,
                     self.backface_culling,
                 )
             }
@@ -1700,17 +1593,11 @@ impl PreparedView {
                 let c0 = self.proj_verts[i0 as usize];
                 let c1 = self.proj_verts[i1 as usize];
                 let c2 = self.proj_verts[i2 as usize];
-                let color = shade_triangle(
-                    Vec3::from_array(c0),
-                    Vec3::from_array(c1),
-                    Vec3::from_array(c2),
-                    base,
-                    true,
-                )?;
                 let inv0 = 1.0 / c0[2];
                 let inv1 = 1.0 / c1[2];
                 let inv2 = 1.0 / c2[2];
                 TriSetup::build(
+                    tref,
                     pp.half_w + c0[0] * pp.fx * inv0,
                     pp.half_h - c0[1] * pp.fy * inv0,
                     -inv0,
@@ -1720,10 +1607,9 @@ impl PreparedView {
                     pp.half_w + c2[0] * pp.fx * inv2,
                     pp.half_h - c2[1] * pp.fy * inv2,
                     -inv2,
-                    color,
                     rw_i,
                     rh_i,
-                    self.aa_mode,
+                    is_rgss4,
                     self.backface_culling,
                 )
             }
@@ -1731,14 +1617,13 @@ impl PreparedView {
     }
 
     fn advance_active(&self, scene: &Scene, band: usize, active: &mut Vec<TriSetup>) {
-        let band_sub_y0 = (band * self.tile_sub) as i32;
+        let band_sub_y0 = (band * self.tile_sub) as i16;
         active.retain(|s| s.max_y >= band_sub_y0);
 
         let start = self.enter_offsets[band];
         let end = self.enter_offsets[band + 1];
-        let mut part_cursor = 0usize;
         for &tref in &self.enter_tris[start..end] {
-            if let Some(setup) = self.build_setup(scene, tref, &mut part_cursor) {
+            if let Some(setup) = self.build_setup(scene, tref) {
                 active.push(setup);
             }
         }
@@ -1766,28 +1651,78 @@ impl PreparedView {
         }
     }
 
-    /// Rasterize one tile `tx` from slice `tris_in_tile` into the given band output buffers.
+    /// Iterate merged small + wide triangles touching tile `tx` in exact `ai` draw order.
+    #[inline(always)]
+    fn for_each_tile_tri<F: FnMut(&TriSetup)>(
+        tx: u16,
+        active: &[TriSetup],
+        small_tris: &[u32],
+        wide_spans: &[(u32, u16, u16)],
+        mut f: F,
+    ) {
+        if wide_spans.is_empty() {
+            for &ai in small_tris {
+                f(&active[ai as usize]);
+            }
+            return;
+        }
+        let mut si = 0usize;
+        let mut wi = 0usize;
+        while si < small_tris.len() && wi < wide_spans.len() {
+            let (wai, w0, w1) = wide_spans[wi];
+            if tx < w0 || tx > w1 {
+                wi += 1;
+                continue;
+            }
+            let sai = small_tris[si];
+            if sai < wai {
+                f(&active[sai as usize]);
+                si += 1;
+            } else {
+                f(&active[wai as usize]);
+                wi += 1;
+            }
+        }
+        while si < small_tris.len() {
+            f(&active[small_tris[si] as usize]);
+            si += 1;
+        }
+        while wi < wide_spans.len() {
+            let (wai, w0, w1) = wide_spans[wi];
+            if tx >= w0 && tx <= w1 {
+                f(&active[wai as usize]);
+            }
+            wi += 1;
+        }
+    }
+
+    /// Rasterize one tile `tx` into the Visibility Buffer and resolve surviving pixels to `band_rgb`/`band_z`.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_single_tile(
         &self,
+        scene: &Scene,
         tx: usize,
         out_y0: usize,
         out_h: usize,
         sub_y0: i32,
         sub_h: i32,
         active: &[TriSetup],
-        tris_in_tile: &[u32],
+        small_tris: &[u32],
+        wide_spans: &[(u32, u16, u16)],
         band_rgb: &mut [u8],
         band_z: &mut Option<&mut [f32]>,
         dst_stride_px: usize,
         dst_x_offset: usize,
-        tile_z: &mut [f32; TILE_PIXELS_MAX],
-        tile_c: &mut [u32; TILE_PIXELS_MAX],
+        rgss_state: &mut TileStateRgss4,
+        grid16_state: &mut TileStateGrid<16, 256, 16>,
+        grid32_state: &mut TileStateGrid<32, 1024, 64>,
     ) {
         let out_x0 = tx * self.tile_out;
         let out_w = (self.width - out_x0).min(self.tile_out);
+        let tx_u16 = tx as u16;
 
-        if tris_in_tile.is_empty() {
+        let has_wide = wide_spans.iter().any(|&(_, w0, w1)| tx_u16 >= w0 && tx_u16 <= w1);
+        if small_tris.is_empty() && !has_wide {
             if let Some(ref grid) = self.grid {
                 grid.fill_rect_in_band(
                     band_rgb,
@@ -1817,119 +1752,83 @@ impl PreparedView {
 
         let sub_x0 = (out_x0 * self.coord_scale) as i32;
         let sub_w = (out_w * self.coord_scale) as i32;
-        let tile_stride = self.tile_sub;
         let is_persp = self.persp.is_some();
+        let mut shade_cache = TileShadeCache::new();
 
         match self.aa_mode {
             AaMode::None => {
-                let used = out_h * tile_stride;
-                tile_z[..used].fill(f32::INFINITY);
-                if let Some(ref grid) = self.grid {
-                    for ly in 0..out_h {
-                        let gy = out_y0 + ly;
-                        let r = ly * tile_stride;
-                        for lx in 0..out_w {
-                            tile_c[r + lx] =
-                                pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background));
-                        }
-                    }
-                } else {
-                    tile_c[..used].fill(self.bg_packed);
-                }
-
-                for &ai in tris_in_tile {
-                    active[ai as usize].rasterize_tile_shifted(
-                        sub_x0,
-                        sub_y0,
-                        sub_w,
-                        sub_h,
-                        tile_stride,
-                        0.0,
-                        0.0,
-                        &mut tile_z[..used],
-                        &mut tile_c[..used],
-                    );
-                }
+                grid16_state.reset(out_h);
+                Self::for_each_tile_tri(tx_u16, active, small_tris, wide_spans, |tri| {
+                    grid16_state.rasterize_tri(tri, sub_x0, sub_y0, sub_w, sub_h);
+                });
 
                 for ly in 0..out_h {
-                    let sy = ly * tile_stride;
+                    let sy = ly * 16;
+                    let gy = out_y0 + ly;
                     let dst_px_row = ly * dst_stride_px + dst_x_offset + out_x0;
                     let dst_row_off = dst_px_row * 3;
                     for lx in 0..out_w {
-                        let c = tile_c[sy + lx];
+                        let vis = grid16_state.vis[sy + lx];
+                        let c = if vis == VIS_EMPTY {
+                            if let Some(ref grid) = self.grid {
+                                pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background))
+                            } else {
+                                self.bg_packed
+                            }
+                        } else {
+                            shade_cache.lookup_or_shade(self, scene, vis)
+                        };
                         let di = dst_row_off + lx * 3;
                         band_rgb[di] = (c & 0xFF) as u8;
                         band_rgb[di + 1] = ((c >> 8) & 0xFF) as u8;
                         band_rgb[di + 2] = ((c >> 16) & 0xFF) as u8;
                         if let Some(ref mut bz) = band_z {
-                            bz[dst_px_row + lx] = self.decode_depth(tile_z[sy + lx]);
+                            bz[dst_px_row + lx] = self.decode_depth(grid16_state.z[sy + lx]);
                         }
                     }
                 }
             }
 
             AaMode::Rgss4 => {
-                const PLANE: usize = 16 * 16;
-                let used_plane = out_h * 16;
-                for s in 0..4 {
-                    let base = s * PLANE;
-                    tile_z[base..base + used_plane].fill(f32::INFINITY);
-                }
-                if let Some(ref grid) = self.grid {
-                    for ly in 0..out_h {
-                        let gy = out_y0 + ly;
-                        let r = ly * 16;
-                        for lx in 0..out_w {
-                            let c = pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background));
-                            tile_c[r + lx] = c;
-                            tile_c[PLANE + r + lx] = c;
-                            tile_c[2 * PLANE + r + lx] = c;
-                            tile_c[3 * PLANE + r + lx] = c;
-                        }
-                    }
-                } else {
-                    for s in 0..4 {
-                        let base = s * PLANE;
-                        tile_c[base..base + used_plane].fill(self.bg_packed);
-                    }
-                }
-
-                // Single-pass over `tris_in_tile` keeps each `TriSetup` in registers/L1 across all 4 RGSS planes!
-                for &ai in tris_in_tile {
-                    let tri = &active[ai as usize];
-                    for (s, &(dx_s, dy_s)) in RGSS4_OFFSETS.iter().enumerate() {
-                        let base = s * PLANE;
-                        tri.rasterize_tile_shifted(
-                            sub_x0,
-                            sub_y0,
-                            sub_w,
-                            sub_h,
-                            16,
-                            dx_s,
-                            dy_s,
-                            &mut tile_z[base..base + used_plane],
-                            &mut tile_c[base..base + used_plane],
-                        );
-                    }
-                }
+                rgss_state.reset(out_h);
+                Self::for_each_tile_tri(tx_u16, active, small_tris, wide_spans, |tri| {
+                    rgss_state.rasterize_tri(tri, sub_x0, sub_y0, sub_w, sub_h);
+                });
 
                 for ly in 0..out_h {
                     let sy = ly * 16;
+                    let gy = out_y0 + ly;
                     let dst_px_row = ly * dst_stride_px + dst_x_offset + out_x0;
                     let dst_row_off = dst_px_row * 3;
                     for lx in 0..out_w {
                         let idx = sy + lx;
-                        let c0 = tile_c[idx];
-                        let c1 = tile_c[PLANE + idx];
-                        let c2 = tile_c[2 * PLANE + idx];
-                        let c3 = tile_c[3 * PLANE + idx];
-
+                        let [v0, v1, v2, v3] = rgss_state.vis[idx];
                         let di = dst_row_off + lx * 3;
-                        if c0 == c1 && c0 == c2 && c0 == c3 {
-                            band_rgb[di] = (c0 & 0xFF) as u8;
-                            band_rgb[di + 1] = ((c0 >> 8) & 0xFF) as u8;
-                            band_rgb[di + 2] = ((c0 >> 16) & 0xFF) as u8;
+
+                        if v0 == v1 && v0 == v2 && v0 == v3 {
+                            let c = if v0 == VIS_EMPTY {
+                                if let Some(ref grid) = self.grid {
+                                    pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background))
+                                } else {
+                                    self.bg_packed
+                                }
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, v0)
+                            };
+                            band_rgb[di] = (c & 0xFF) as u8;
+                            band_rgb[di + 1] = ((c >> 8) & 0xFF) as u8;
+                            band_rgb[di + 2] = ((c >> 16) & 0xFF) as u8;
                         } else {
+                            let bg = if let Some(ref grid) = self.grid {
+                                pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background))
+                            } else {
+                                self.bg_packed
+                            };
+                            let c0 = if v0 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v0) };
+                            let c1 = if v1 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v1) };
+                            let c2 = if v2 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v2) };
+                            let c3 = if v3 == VIS_EMPTY { bg } else { shade_cache.lookup_or_shade(self, scene, v3) };
+
                             band_rgb[di] = (((c0 & 0xFF)
                                 + (c1 & 0xFF)
                                 + (c2 & 0xFF)
@@ -1949,27 +1848,36 @@ impl PreparedView {
                                 + 2)
                                 >> 2) as u8;
                         }
+
                         if let Some(ref mut bz) = band_z {
-                            // Only emit finite cavity depth for fully covered, depth-coherent pixels
-                            // so silhouettes never tint background-blended pixels or invent phantom Z.
-                            let z0 = self.decode_depth(tile_z[idx]);
-                            let z1 = self.decode_depth(tile_z[PLANE + idx]);
-                            let z2 = self.decode_depth(tile_z[2 * PLANE + idx]);
-                            let z3 = self.decode_depth(tile_z[3 * PLANE + idx]);
-                            if z0.is_finite()
-                                && z1.is_finite()
-                                && z2.is_finite()
-                                && z3.is_finite()
+                            let [zr0, zr1, zr2, zr3] = rgss_state.z[idx];
+                            if zr0.is_finite()
+                                && zr1.is_finite()
+                                && zr2.is_finite()
+                                && zr3.is_finite()
                             {
-                                let z_min = fmin(fmin(z0, z1), fmin(z2, z3));
-                                let z_max = fmax(fmax(z0, z1), fmax(z2, z3));
-                                let z_avg = 0.25 * (z0 + z1 + z2 + z3);
-                                let coherent = if is_persp {
-                                    (z_max - z_min) <= z_min * 0.15
+                                let z0 = self.decode_depth(zr0);
+                                let z1 = self.decode_depth(zr1);
+                                let z2 = self.decode_depth(zr2);
+                                let z3 = self.decode_depth(zr3);
+                                if z0.is_finite()
+                                    && z1.is_finite()
+                                    && z2.is_finite()
+                                    && z3.is_finite()
+                                {
+                                    let z_min = fmin(fmin(z0, z1), fmin(z2, z3));
+                                    let z_max = fmax(fmax(z0, z1), fmax(z2, z3));
+                                    let z_avg = 0.25 * (z0 + z1 + z2 + z3);
+                                    let coherent = if is_persp {
+                                        (z_max - z_min) <= z_min * 0.15
+                                    } else {
+                                        (z_max - z_min) <= 4.0
+                                    };
+                                    bz[dst_px_row + lx] =
+                                        if coherent { z_avg } else { f32::INFINITY };
                                 } else {
-                                    (z_max - z_min) <= 4.0
-                                };
-                                bz[dst_px_row + lx] = if coherent { z_avg } else { f32::INFINITY };
+                                    bz[dst_px_row + lx] = f32::INFINITY;
+                                }
                             } else {
                                 bz[dst_px_row + lx] = f32::INFINITY;
                             }
@@ -1979,68 +1887,81 @@ impl PreparedView {
             }
 
             AaMode::Grid4x4 => {
-                let used = (sub_h as usize) * tile_stride;
-                tile_z[..used].fill(f32::INFINITY);
-                if let Some(ref grid) = self.grid {
-                    for ly in 0..out_h {
-                        let gy = out_y0 + ly;
-                        for lx in 0..out_w {
-                            let c = pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background));
-                            let sy_base = ly * 4;
-                            let sx_base = lx * 4;
-                            for dy in 0..4 {
-                                let row = (sy_base + dy) * tile_stride + sx_base;
-                                tile_c[row] = c;
-                                tile_c[row + 1] = c;
-                                tile_c[row + 2] = c;
-                                tile_c[row + 3] = c;
-                            }
-                        }
-                    }
-                } else {
-                    tile_c[..used].fill(self.bg_packed);
-                }
-
-                for &ai in tris_in_tile {
-                    active[ai as usize].rasterize_tile_shifted(
-                        sub_x0,
-                        sub_y0,
-                        sub_w,
-                        sub_h,
-                        tile_stride,
-                        0.0,
-                        0.0,
-                        &mut tile_z[..used],
-                        &mut tile_c[..used],
-                    );
-                }
+                grid32_state.reset(sub_h as usize);
+                Self::for_each_tile_tri(tx_u16, active, small_tris, wide_spans, |tri| {
+                    grid32_state.rasterize_tri(tri, sub_x0, sub_y0, sub_w, sub_h);
+                });
 
                 for ly in 0..out_h {
                     let sy_base = ly * 4;
+                    let gy = out_y0 + ly;
                     let dst_px_row = ly * dst_stride_px + dst_x_offset + out_x0;
                     let dst_row_off = dst_px_row * 3;
                     for lx in 0..out_w {
                         let sx_base = lx * 4;
-                        let first = tile_c[sy_base * tile_stride + sx_base];
-                        let mut uniform = true;
-                        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                        let mut z_sum = 0.0f32;
-                        let mut z_min = f32::INFINITY;
-                        let mut z_max = f32::NEG_INFINITY;
-                        let mut z_cnt = 0u32;
-                        let need_z = band_z.is_some();
+                        let first_v = grid32_state.vis[sy_base * 32 + sx_base];
+                        let mut uniform_v = true;
                         for dy in 0..4 {
-                            let row = (sy_base + dy) * tile_stride + sx_base;
-                            for dx in 0..4 {
-                                let c = tile_c[row + dx];
-                                if c != first {
-                                    uniform = false;
+                            let row = (sy_base + dy) * 32 + sx_base;
+                            if grid32_state.vis[row] != first_v
+                                || grid32_state.vis[row + 1] != first_v
+                                || grid32_state.vis[row + 2] != first_v
+                                || grid32_state.vis[row + 3] != first_v
+                            {
+                                uniform_v = false;
+                                break;
+                            }
+                        }
+
+                        let di = dst_row_off + lx * 3;
+                        if uniform_v {
+                            let c = if first_v == VIS_EMPTY {
+                                if let Some(ref grid) = self.grid {
+                                    pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background))
+                                } else {
+                                    self.bg_packed
                                 }
-                                sr += c & 0xFF;
-                                sg += (c >> 8) & 0xFF;
-                                sb += (c >> 16) & 0xFF;
-                                if need_z {
-                                    let zd = self.decode_depth(tile_z[row + dx]);
+                            } else {
+                                shade_cache.lookup_or_shade(self, scene, first_v)
+                            };
+                            band_rgb[di] = (c & 0xFF) as u8;
+                            band_rgb[di + 1] = ((c >> 8) & 0xFF) as u8;
+                            band_rgb[di + 2] = ((c >> 16) & 0xFF) as u8;
+                        } else {
+                            let bg = if let Some(ref grid) = self.grid {
+                                pack_rgb(grid.bg_color_at(out_x0 + lx, gy, self.background))
+                            } else {
+                                self.bg_packed
+                            };
+                            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                            for dy in 0..4 {
+                                let row = (sy_base + dy) * 32 + sx_base;
+                                for dx in 0..4 {
+                                    let v = grid32_state.vis[row + dx];
+                                    let c = if v == VIS_EMPTY {
+                                        bg
+                                    } else {
+                                        shade_cache.lookup_or_shade(self, scene, v)
+                                    };
+                                    sr += c & 0xFF;
+                                    sg += (c >> 8) & 0xFF;
+                                    sb += (c >> 16) & 0xFF;
+                                }
+                            }
+                            band_rgb[di] = ((sr + 8) >> 4) as u8;
+                            band_rgb[di + 1] = ((sg + 8) >> 4) as u8;
+                            band_rgb[di + 2] = ((sb + 8) >> 4) as u8;
+                        }
+
+                        if let Some(ref mut bz) = band_z {
+                            let mut z_sum = 0.0f32;
+                            let mut z_min = f32::INFINITY;
+                            let mut z_max = f32::NEG_INFINITY;
+                            let mut z_cnt = 0u32;
+                            for dy in 0..4 {
+                                let row = (sy_base + dy) * 32 + sx_base;
+                                for dx in 0..4 {
+                                    let zd = self.decode_depth(grid32_state.z[row + dx]);
                                     if zd.is_finite() {
                                         z_sum += zd;
                                         z_min = fmin(z_min, zd);
@@ -2049,18 +1970,6 @@ impl PreparedView {
                                     }
                                 }
                             }
-                        }
-                        let di = dst_row_off + lx * 3;
-                        if uniform {
-                            band_rgb[di] = (first & 0xFF) as u8;
-                            band_rgb[di + 1] = ((first >> 8) & 0xFF) as u8;
-                            band_rgb[di + 2] = ((first >> 16) & 0xFF) as u8;
-                        } else {
-                            band_rgb[di] = ((sr + 8) >> 4) as u8;
-                            band_rgb[di + 1] = ((sg + 8) >> 4) as u8;
-                            band_rgb[di + 2] = ((sb + 8) >> 4) as u8;
-                        }
-                        if let Some(ref mut bz) = band_z {
                             if z_cnt == 16 {
                                 let coherent = if is_persp {
                                     (z_max - z_min) <= z_min * 0.15
@@ -2085,6 +1994,7 @@ impl PreparedView {
     #[allow(clippy::too_many_arguments)]
     fn rasterize_active_band(
         &self,
+        scene: &Scene,
         band: usize,
         active: &[TriSetup],
         band_rgb: &mut [u8],
@@ -2129,18 +2039,24 @@ impl PreparedView {
         let sub_y1 = sub_y0 + sub_h - 1;
         let tile_sub_i = self.tile_sub as i32;
         let max_tx = (self.num_tiles_x - 1) as i32;
-        let subpixel_margin = if self.aa_mode == AaMode::Rgss4 { 0.5 } else { 0.0 };
 
-        scratch.spans.clear();
+        // Two-level binning: triangles spanning `<= WIDE_TILE_SPAN_THRESHOLD` tiles enter dense
+        // local tile lists; wider triangles stay in `spans_wide` and are merged per tile in order.
+        scratch.spans_small.clear();
+        scratch.spans_wide.clear();
         for (ai, s) in active.iter().enumerate() {
-            if let Some((bx0, bx1)) = s.band_x_span(sub_y0, sub_y1, subpixel_margin) {
+            if let Some((bx0, bx1)) = s.band_x_span(sub_y0, sub_y1) {
                 let tx0 = (bx0 / tile_sub_i).clamp(0, max_tx) as u16;
                 let tx1 = (bx1 / tile_sub_i).clamp(0, max_tx) as u16;
-                scratch.spans.push((ai as u32, tx0, tx1));
+                if tx1 - tx0 <= WIDE_TILE_SPAN_THRESHOLD {
+                    scratch.spans_small.push((ai as u32, tx0, tx1));
+                } else {
+                    scratch.spans_wide.push((ai as u32, tx0, tx1));
+                }
             }
         }
 
-        if scratch.spans.is_empty() {
+        if scratch.spans_small.is_empty() && scratch.spans_wide.is_empty() {
             if let Some(ref grid) = self.grid {
                 grid.fill_rect_in_band(
                     band_rgb,
@@ -2168,11 +2084,7 @@ impl PreparedView {
             return (out_h, true);
         }
 
-        // Bounded-memory chunked path: processes at most `TILE_COL_CHUNK` tiles at a time so
-        // even 300K wide overlapping triangles at 4096px never blow up `tile_tris`.
-        let spans_owned_len = scratch.spans.len();
-        let mut tile_z = [f32::INFINITY; TILE_PIXELS_MAX];
-        let mut tile_c = [self.bg_packed; TILE_PIXELS_MAX];
+        let small_len = scratch.spans_small.len();
 
         let mut tx_base = 0usize;
         while tx_base < self.num_tiles_x {
@@ -2183,8 +2095,8 @@ impl PreparedView {
 
             scratch.tile_counts.clear();
             scratch.tile_counts.resize(chunk_tiles, 0);
-            for i in 0..spans_owned_len {
-                let (_, tx0, tx1) = scratch.spans[i];
+            for i in 0..small_len {
+                let (_, tx0, tx1) = scratch.spans_small[i];
                 if tx1 < lo_u16 || tx0 > hi_u16 {
                     continue;
                 }
@@ -2217,13 +2129,14 @@ impl PreparedView {
                 for tx in tx_base..tx_end {
                     let tx_u16 = tx as u16;
                     scratch.tile_tris.clear();
-                    for i in 0..spans_owned_len {
-                        let (ai, tx0, tx1) = scratch.spans[i];
+                    for i in 0..small_len {
+                        let (ai, tx0, tx1) = scratch.spans_small[i];
                         if tx_u16 >= tx0 && tx_u16 <= tx1 {
                             scratch.tile_tris.push(ai);
                         }
                     }
                     self.rasterize_single_tile(
+                        scene,
                         tx,
                         out_y0,
                         out_h,
@@ -2231,12 +2144,14 @@ impl PreparedView {
                         sub_h,
                         active,
                         &scratch.tile_tris,
+                        &scratch.spans_wide,
                         band_rgb,
                         &mut band_z,
                         dst_stride_px,
                         dst_x_offset,
-                        &mut tile_z,
-                        &mut tile_c,
+                        &mut scratch.rgss_state,
+                        &mut scratch.grid16_state,
+                        &mut scratch.grid32_state,
                     );
                 }
             } else {
@@ -2246,8 +2161,8 @@ impl PreparedView {
                     .tile_counts
                     .copy_from_slice(&scratch.tile_offsets[..chunk_tiles]);
 
-                for i in 0..spans_owned_len {
-                    let (ai, tx0, tx1) = scratch.spans[i];
+                for i in 0..small_len {
+                    let (ai, tx0, tx1) = scratch.spans_small[i];
                     if tx1 < lo_u16 || tx0 > hi_u16 {
                         continue;
                     }
@@ -2265,6 +2180,7 @@ impl PreparedView {
                     let t_start = scratch.tile_offsets[c] as usize;
                     let t_end = scratch.tile_offsets[c + 1] as usize;
                     self.rasterize_single_tile(
+                        scene,
                         tx,
                         out_y0,
                         out_h,
@@ -2272,12 +2188,14 @@ impl PreparedView {
                         sub_h,
                         active,
                         &scratch.tile_tris[t_start..t_end],
+                        &scratch.spans_wide,
                         band_rgb,
                         &mut band_z,
                         dst_stride_px,
                         dst_x_offset,
-                        &mut tile_z,
-                        &mut tile_c,
+                        &mut scratch.rgss_state,
+                        &mut scratch.grid16_state,
+                        &mut scratch.grid32_state,
                     );
                 }
             }
@@ -2300,7 +2218,6 @@ impl PreparedView {
         let num_strips = num_strips.clamp(1, self.num_bands.max(1));
         let strip_bands = self.num_bands.div_ceil(num_strips);
 
-        // 1. Parallel strip rasterization (1 thread per horizontal strip, 0 per-band spawns).
         let strips: Vec<(usize, usize, Vec<u8>, Option<Vec<f32>>)> = thread::scope(|s| {
             let mut handles = Vec::with_capacity(num_strips);
             for strip_idx in 0..num_strips {
@@ -2333,6 +2250,7 @@ impl PreparedView {
                             &mut z[z_off..z_off + out_h * self.width]
                         });
                         self.rasterize_active_band(
+                            scene,
                             band,
                             &active,
                             rgb_slice,
@@ -2351,7 +2269,6 @@ impl PreparedView {
                 .collect()
         });
 
-        // 2. Parallel CAD cavity pass reading neighboring strips' Z slices directly (exact match!).
         if cavity {
             let mut rgbs: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(strips.len());
             let mut zs: Vec<(Vec<f32>, usize)> = Vec::with_capacity(strips.len());
@@ -2399,7 +2316,6 @@ impl PreparedView {
             return rgbs;
         }
 
-        // Draw grid labels when cavity is off.
         let mut rgbs: Vec<(usize, usize, Vec<u8>)> = strips
             .into_iter()
             .map(|(y0, sh, rgb, _)| (y0, sh, rgb))
@@ -2447,14 +2363,16 @@ fn fill_rect_z_inf(
     }
 }
 
-/// Screen-space CAD Cavity + soft contact AO over a 3-band streaming depth ring.
+/// Screen-space directional CAD Cavity + soft contact AO over a 3-band streaming depth ring.
 ///
 /// - For orthographic views, evaluates opposite-pair second-order depth curvature in pixel depth units.
 /// - For perspective views, evaluates curvature in inverse depth `q = 1 / Z` where flat tilted
 ///   planes are strictly affine (`(q+ + q-)/2 - q0 == 0`) so flat faces get ZERO false brightening
-///   or darkening!
+///   or darkening.
+/// - Directional sky-light asymmetry (inspired by OSPRay `scivis`): vertical/diagonal pairs subtly
+///   emphasize overhang shadows (`zm` above closer -> `1.12x`) and top-lit convex bevels.
 #[allow(clippy::too_many_arguments)]
-fn apply_cad_cavity_band(
+pub(crate) fn apply_cad_cavity_band(
     cur_rgb: &mut [u8],
     stride_px: usize,
     panel_x0: usize,
@@ -2465,17 +2383,18 @@ fn apply_cad_cavity_band(
     next_z: Option<(&[f32], usize)>,
     persp_fy_out: Option<f32>,
 ) {
-    const INNER_PAIRS: [(isize, isize, f32); 4] = [
-        (2, 0, 2.0),
-        (0, 2, 2.0),
-        (2, 2, 2.828_427_1),
-        (2, -2, 2.828_427_1),
+    // `(dx, dy, r_px, has_vertical)`: for `has_vertical = true`, `zp` is BELOW (`+dy`) and `zm` is ABOVE (`-dy`).
+    const INNER_PAIRS: [(isize, isize, f32, bool); 4] = [
+        (2, 0, 2.0, false),
+        (0, 2, 2.0, true),
+        (2, 2, 2.828_427_1, true),
+        (-2, 2, 2.828_427_1, true),
     ];
-    const OUTER_PAIRS: [(isize, isize, f32); 4] = [
-        (5, 0, 5.0),
-        (0, 5, 5.0),
-        (4, 4, 5.656_854_2),
-        (4, -4, 5.656_854_2),
+    const OUTER_PAIRS: [(isize, isize, f32, bool); 4] = [
+        (5, 0, 5.0, false),
+        (0, 5, 5.0, true),
+        (4, 4, 5.656_854_2, true),
+        (-4, 4, 5.656_854_2, true),
     ];
     const MAX_DZ_INNER: f32 = 6.5;
     const W_INNER: f32 = 0.145;
@@ -2512,11 +2431,13 @@ fn apply_cad_cavity_band(
     };
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn pair_contrib(
         zc: f32,
-        zp: f32,
-        zm: f32,
+        zp_below: f32,
+        zm_above: f32,
         r_px: f32,
+        has_vertical: bool,
         persp_fy_out: Option<f32>,
         max_dz: f32,
         valley_thresh: f32,
@@ -2527,15 +2448,14 @@ fn apply_cad_cavity_band(
         valley: &mut f32,
         ridge: &mut f32,
     ) {
-        if !zp.is_finite() || !zm.is_finite() {
+        if !zp_below.is_finite() || !zm_above.is_finite() {
             return;
         }
         let (dp, dm, max_abs) = match persp_fy_out {
             Some(fy_out) => {
-                // Inverse-depth difference: exact zero on any flat tilted plane in perspective!
                 let zc_s = zc.max(1e-12);
-                let zp_s = zp.max(1e-12);
-                let zm_s = zm.max(1e-12);
+                let zp_s = zp_below.max(1e-12);
+                let zm_s = zm_above.max(1e-12);
                 let dp_lin = ((zc_s - zp_s) / zc_s) * fy_out;
                 let dm_lin = ((zc_s - zm_s) / zc_s) * fy_out;
                 let max_lin = dp_lin.abs().max(dm_lin.abs());
@@ -2544,8 +2464,8 @@ fn apply_cad_cavity_band(
                 (dp_inv, dm_inv, max_lin)
             }
             None => {
-                let dp = zc - zp;
-                let dm = zc - zm;
+                let dp = zc - zp_below;
+                let dm = zc - zm_above;
                 (dp, dm, dp.abs().max(dm.abs()))
             }
         };
@@ -2554,9 +2474,21 @@ fn apply_cad_cavity_band(
             let t = max_abs / max_dz;
             let atten = 1.0 - t * t;
             if curv > valley_thresh {
-                *valley += fmin((curv - valley_thresh) * valley_gain, 1.0) * atten * weight;
+                let sky_bias = if has_vertical {
+                    if dm > dp { 1.12 } else { 0.88 }
+                } else {
+                    1.0
+                };
+                *valley +=
+                    fmin((curv - valley_thresh) * valley_gain, 1.0) * atten * weight * sky_bias;
             } else if curv < -ridge_thresh {
-                *ridge += fmin((-curv - ridge_thresh) * ridge_gain, 1.0) * atten * weight;
+                let sky_bias = if has_vertical {
+                    if dm < dp { 1.12 } else { 0.90 }
+                } else {
+                    1.0
+                };
+                *ridge +=
+                    fmin((-curv - ridge_thresh) * ridge_gain, 1.0) * atten * weight * sky_bias;
             }
         }
     }
@@ -2569,12 +2501,10 @@ fn apply_cad_cavity_band(
         let row_px = ly * stride_px;
         let cur_row = &cur_z[row_px..row_px + stride_px];
 
-        // Quick skip if the entire panel scanline has no finite surface depth.
         if !cur_row[panel_x0..panel_x1].iter().any(|z| z.is_finite()) {
             continue;
         }
 
-        // Pre-resolve neighbor row slices once per scanline (eliminating 16 closures per pixel).
         let row_m5 = get_row(y_i - 5);
         let row_m4 = get_row(y_i - 4);
         let row_m2 = get_row(y_i - 2);
@@ -2582,7 +2512,6 @@ fn apply_cad_cavity_band(
         let row_p4 = get_row(y_i + 4);
         let row_p5 = get_row(y_i + 5);
 
-        // Fast branchless interior columns [inner_x0..inner_x1)
         for x in inner_x0..inner_x1 {
             let zc = cur_row[x];
             if !zc.is_finite() {
@@ -2591,22 +2520,20 @@ fn apply_cad_cavity_band(
             let mut valley = 0.0f32;
             let mut ridge = 0.0f32;
 
-            // Inner ring (dx, dy): (2,0), (0,2), (2,2), (2,-2)
-            pair_contrib(zc, cur_row[x + 2], cur_row[x - 2], 2.0, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+            pair_contrib(zc, cur_row[x + 2], cur_row[x - 2], 2.0, false, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
             if let (Some(rp2), Some(rm2)) = (row_p2, row_m2) {
-                pair_contrib(zc, rp2[x], rm2[x], 2.0, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rp2[x + 2], rm2[x - 2], 2.828_427_1, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
-                pair_contrib(zc, rm2[x + 2], rp2[x - 2], 2.828_427_1, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x], rm2[x], 2.0, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x + 2], rm2[x - 2], 2.828_427_1, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp2[x - 2], rm2[x + 2], 2.828_427_1, true, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
             }
 
-            // Outer ring (dx, dy): (5,0), (0,5), (4,4), (4,-4)
-            pair_contrib(zc, cur_row[x + 5], cur_row[x - 5], 5.0, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+            pair_contrib(zc, cur_row[x + 5], cur_row[x - 5], 5.0, false, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             if let (Some(rp5), Some(rm5)) = (row_p5, row_m5) {
-                pair_contrib(zc, rp5[x], rm5[x], 5.0, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp5[x], rm5[x], 5.0, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             }
             if let (Some(rp4), Some(rm4)) = (row_p4, row_m4) {
-                pair_contrib(zc, rp4[x + 4], rm4[x - 4], 5.656_854_2, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
-                pair_contrib(zc, rm4[x + 4], rp4[x - 4], 5.656_854_2, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp4[x + 4], rm4[x - 4], 5.656_854_2, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                pair_contrib(zc, rp4[x - 4], rm4[x + 4], 5.656_854_2, true, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
             }
 
             if valley > 1e-4 || ridge > 1e-4 {
@@ -2620,7 +2547,6 @@ fn apply_cad_cavity_band(
             }
         }
 
-        // Border columns (up to 5 px on left and right of panel) with bounds checks
         let sample_z_border = |sx: isize, sy: isize| -> f32 {
             if sx < x0_i || sx >= x1_i {
                 return f32::INFINITY;
@@ -2639,15 +2565,15 @@ fn apply_cad_cavity_band(
                 let x_i = x as isize;
                 let mut valley = 0.0f32;
                 let mut ridge = 0.0f32;
-                for &(dx, dy, r_px) in &INNER_PAIRS {
+                for &(dx, dy, r_px, has_v) in &INNER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
+                    pair_contrib(zc, zp, zm, r_px, has_v, persp_fy_out, MAX_DZ_INNER, 0.03, 1.25, 0.04, 0.90, W_INNER, &mut valley, &mut ridge);
                 }
-                for &(dx, dy, r_px) in &OUTER_PAIRS {
+                for &(dx, dy, r_px, has_v) in &OUTER_PAIRS {
                     let zp = sample_z_border(x_i + dx, y_i + dy);
                     let zm = sample_z_border(x_i - dx, y_i - dy);
-                    pair_contrib(zc, zp, zm, r_px, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
+                    pair_contrib(zc, zp, zm, r_px, has_v, persp_fy_out, MAX_DZ_OUTER, 0.025, 1.15, 0.04, 0.70, W_OUTER, &mut valley, &mut ridge);
                 }
                 if valley > 1e-4 || ridge > 1e-4 {
                     let ao = 1.0 - 0.34 * fmin(valley, 1.0);
@@ -2663,7 +2589,7 @@ fn apply_cad_cavity_band(
     }
 }
 
-fn validate_scene_and_opts(scene: &Scene, opts: &RenderOptions) -> Result<(), String> {
+pub(crate) fn validate_scene_and_opts(scene: &Scene, opts: &RenderOptions) -> Result<(), String> {
     scene.validate_structure()?;
     if opts.width == 0 || opts.height == 0 || opts.width > 4096 || opts.height > 4096 {
         return Err("Image width and height must be in 1..=4096".to_string());
@@ -2677,6 +2603,19 @@ fn validate_scene_and_opts(scene: &Scene, opts: &RenderOptions) -> Result<(), St
     Ok(())
 }
 
+#[inline]
+fn should_use_bvh4(scene: &Scene, opts: &RenderOptions, view_count: usize) -> bool {
+    match opts.backend {
+        RenderBackend::Raster => false,
+        RenderBackend::Bvh4 => true,
+        RenderBackend::Auto => {
+            let tris = scene.indices.len();
+            (scene.has_bvh4_cached() && tris >= 1_000_000)
+                || (view_count >= 4 && tris >= 8_000_000)
+        }
+    }
+}
+
 pub fn render_single_camera(
     scene: &Scene,
     camera: &CameraSpec,
@@ -2684,7 +2623,7 @@ pub fn render_single_camera(
 ) -> Result<Vec<u8>, String> {
     validate_scene_and_opts(scene, opts)?;
     let resolved = camera.resolve(&scene.aabb, opts.padding, opts.width, opts.height)?;
-    render_resolved_to_png(scene, &resolved, opts, true)
+    render_resolved_to_png(scene, &resolved, opts, true, should_use_bvh4(scene, opts, 1))
 }
 
 fn render_resolved_to_png(
@@ -2692,6 +2631,7 @@ fn render_resolved_to_png(
     resolved: &ResolvedCamera,
     opts: &RenderOptions,
     allow_intra_parallel: bool,
+    use_bvh4: bool,
 ) -> Result<Vec<u8>, String> {
     let avail = if allow_intra_parallel {
         thread::available_parallelism()
@@ -2701,9 +2641,28 @@ fn render_resolved_to_png(
     } else {
         1
     };
+
+    if use_bvh4 {
+        let bvh_threads = if allow_intra_parallel {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(16)
+        } else {
+            1
+        };
+        let strips = render_bvh4_to_rgb_strips(scene, resolved, opts, bvh_threads, 0)?;
+        let mut encoder = StreamingPngEncoder::new(opts.width, opts.height, opts.background)?;
+        let row_bytes = (opts.width as usize) * 3;
+        for (_, strip_h, strip_rgb) in strips {
+            for ly in 0..strip_h {
+                encoder.write_rgb_row(&strip_rgb[ly * row_bytes..(ly + 1) * row_bytes])?;
+            }
+        }
+        return encoder.finish();
+    }
     let num_bands = (opts.height as usize).div_ceil(opts.aa_mode.tile_out());
     let px_count = (opts.width as usize) * (opts.height as usize);
-    // Strip-parallel path activates for large meshes on normal resolutions (<= 2048^2 -> <= 28 MB strip buf).
     let use_strip_parallel =
         avail > 1 && scene.indices.len() >= 16_384 && num_bands >= 2 && px_count <= 2048 * 2048;
     let num_strips = if use_strip_parallel {
@@ -2742,6 +2701,7 @@ fn render_resolved_to_png(
             }
 
             view.rasterize_active_band(
+                scene,
                 band,
                 &active,
                 &mut band_rgb,
@@ -2762,7 +2722,6 @@ fn render_resolved_to_png(
         return encoder.finish();
     }
 
-    // 3-band Z ring + 2-band RGB ring (cavity only reads neighbor Z, never neighbor RGB).
     let band_px = view.width * view.tile_out;
     let mut rgb_ring = [vec![0u8; band_px * 3], vec![0u8; band_px * 3]];
     let mut z_ring = [
@@ -2834,6 +2793,7 @@ fn render_resolved_to_png(
         let rgb_s = band % 2;
         view.advance_active(scene, band, &mut active);
         let (h, is_empty) = view.rasterize_active_band(
+            scene,
             band,
             &active,
             &mut rgb_ring[rgb_s],
@@ -2927,15 +2887,33 @@ fn render_resolved_batch(
     items: &[(String, ResolvedCamera)],
     opts: &RenderOptions,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let use_bvh4 = should_use_bvh4(scene, opts, items.len());
     if items.len() <= 1 {
         let mut out = Vec::with_capacity(items.len());
         if let Some((name, resolved)) = items.first() {
             out.push((
                 name.clone(),
-                render_resolved_to_png(scene, resolved, opts, true)?,
+                render_resolved_to_png(scene, resolved, opts, true, use_bvh4)?,
             ));
         }
         return Ok(out);
+    }
+
+    // Warm up the active acceleration structure once across all cores before per-view workers start.
+    if use_bvh4 {
+        let _ = scene.get_or_build_bvh4();
+        // For BVH4, tracing one view at a time across all cores preserves L2/L3 BVH node coherence
+        // and keeps strip memory 4x lower than tracing all views concurrently.
+        let mut out = Vec::with_capacity(items.len());
+        for (name, resolved) in items {
+            out.push((
+                name.clone(),
+                render_resolved_to_png(scene, resolved, opts, true, true)?,
+            ));
+        }
+        return Ok(out);
+    } else {
+        let _ = scene.get_or_build_meshlets();
     }
 
     let max_threads = thread::available_parallelism()
@@ -2948,13 +2926,12 @@ fn render_resolved_batch(
         for (name, resolved) in items {
             out.push((
                 name.clone(),
-                render_resolved_to_png(scene, resolved, opts, false)?,
+                render_resolved_to_png(scene, resolved, opts, false, use_bvh4)?,
             ));
         }
         return Ok(out);
     }
 
-    // Dynamic work-stealing across views so all cores stay busy even when items.len() isn't a multiple of threads.
     let next_idx = AtomicUsize::new(0);
     let results: Vec<Result<Vec<(usize, Vec<u8>)>, String>> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(max_threads);
@@ -2967,7 +2944,7 @@ fn render_resolved_batch(
                     if i >= items.len() {
                         break;
                     }
-                    let png = render_resolved_to_png(scene, &items[i].1, opts, false)?;
+                    let png = render_resolved_to_png(scene, &items[i].1, opts, false, use_bvh4)?;
                     local.push((i, png));
                 }
                 Ok::<_, String>(local)
@@ -3015,6 +2992,13 @@ pub fn render_blueprint_sheet(
         return Err("Blueprint panel width and height must be in 1..=2048".to_string());
     }
 
+    let use_bvh4 = should_use_bvh4(scene, opts, 4);
+    if use_bvh4 {
+        let _ = scene.get_or_build_bvh4();
+    } else {
+        let _ = scene.get_or_build_meshlets();
+    }
+
     let pw = opts.width as usize;
     let ph = opts.height as usize;
     let total_w = pw * 2;
@@ -3034,7 +3018,6 @@ pub fn render_blueprint_sheet(
 
     let mut encoder = StreamingPngEncoder::new(total_w as u32, total_h as u32, opts.background)?;
     let band_px = total_w * tile_out;
-    // Allocate only what's needed: 1 RGB band when cavity is off, 2 RGB + 3 Z bands when cavity is on.
     let mut rgb_ring = if opts.cavity {
         vec![vec![0u8; band_px * 3], vec![0u8; band_px * 3]]
     } else {
@@ -3112,16 +3095,13 @@ pub fn render_blueprint_sheet(
         let (lw, lbh) = panel_badge_sizes[row_pair * 2];
         let (rw_badge, _) = panel_badge_sizes[row_pair * 2 + 1];
 
-        // Prevent title and footer badges from ever overlapping on short panels (e.g. 512x48).
         let title_bottom = 10 + lbh;
         let dim_y = ph.saturating_sub(dims_bh + 8);
         let show_dims_footer =
             show_labels && row_pair == 1 && pw >= dims_bw + 24 && dim_y >= title_bottom + 6;
         let reserve_bottom_left = if show_dims_footer { dims_bh + 12 } else { 0 };
 
-        if use_parallel_panels {
-            // Render both panels in parallel (and strip-parallel inside each panel for big meshes),
-            // ZERO per-band thread spawns!
+        if use_parallel_panels || use_bvh4 {
             let panel_threads = (avail_threads / 2).clamp(1, 4);
             let panel_strips = if scene.indices.len() >= 16_384 {
                 panel_threads.min(num_bands)
@@ -3131,24 +3111,44 @@ pub fn render_blueprint_sheet(
             let (left_strips, right_strips) = thread::scope(|s| -> Result<_, String> {
                 let hl = thread::Builder::new()
                     .spawn_scoped(s, move || {
-                        let v = PreparedView::prepare(scene, cam_l, opts, panel_threads, panel_strips)?;
-                        Ok::<_, String>(v.render_to_rgb_strips(
-                            scene,
-                            opts.cavity,
-                            panel_strips,
-                            reserve_bottom_left,
-                        ))
+                        if use_bvh4 {
+                            render_bvh4_to_rgb_strips(
+                                scene,
+                                cam_l,
+                                opts,
+                                panel_threads,
+                                reserve_bottom_left,
+                            )
+                        } else {
+                            let v = PreparedView::prepare(
+                                scene,
+                                cam_l,
+                                opts,
+                                panel_threads,
+                                panel_strips,
+                            )?;
+                            Ok::<_, String>(v.render_to_rgb_strips(
+                                scene,
+                                opts.cavity,
+                                panel_strips,
+                                reserve_bottom_left,
+                            ))
+                        }
                     })
                     .map_err(|e| format!("Failed spawning blueprint thread: {e}"))?;
-                let right_v = PreparedView::prepare(scene, cam_r, opts, panel_threads, panel_strips)?;
-                let right_s = right_v.render_to_rgb_strips(scene, opts.cavity, panel_strips, 0);
+                let right_s = if use_bvh4 {
+                    render_bvh4_to_rgb_strips(scene, cam_r, opts, panel_threads, 0)?
+                } else {
+                    let right_v =
+                        PreparedView::prepare(scene, cam_r, opts, panel_threads, panel_strips)?;
+                    right_v.render_to_rgb_strips(scene, opts.cavity, panel_strips, 0)
+                };
                 let left_s = hl
                     .join()
                     .map_err(|_| "Blueprint left panel thread panicked".to_string())??;
                 Ok((left_s, right_s))
             })?;
 
-            // Flatten each panel's strips row-by-row with divider border and badges into PNG encoder.
             let mut combined_row = vec![0u8; row_bytes];
             let mut l_iter = left_strips.into_iter().flat_map(|(_, sh, rgb)| {
                 (0..sh).map(move |ly| rgb[ly * pw * 3..(ly + 1) * pw * 3].to_vec())
@@ -3301,7 +3301,7 @@ pub fn render_blueprint_sheet(
                 None
             };
             let (h_l, _) = left_v.rasterize_active_band(
-                band, &active_left, &mut rgb_ring[rgb_s], bz_l, total_w, 0, &mut scratch_left,
+                scene, band, &active_left, &mut rgb_ring[rgb_s], bz_l, total_w, 0, &mut scratch_left,
             );
             let bz_r = if opts.cavity {
                 Some(z_ring[z_s].as_mut_slice())
@@ -3309,7 +3309,7 @@ pub fn render_blueprint_sheet(
                 None
             };
             right_v.rasterize_active_band(
-                band, &active_right, &mut rgb_ring[rgb_s], bz_r, total_w, pw, &mut scratch_right,
+                scene, band, &active_right, &mut rgb_ring[rgb_s], bz_r, total_w, pw, &mut scratch_right,
             );
             h_ring[z_s] = h_l;
 

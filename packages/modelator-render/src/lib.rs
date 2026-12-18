@@ -6,7 +6,7 @@ use modelator_render_core::math::Vec3;
 use modelator_render_core::mesh::Scene;
 use modelator_render_core::rasterizer::{
     render_blueprint_sheet, render_scene_cameras, render_scene_views, render_single_camera,
-    AaMode, RenderOptions,
+    AaMode, RenderBackend, RenderOptions,
 };
 use modelator_render_core::threemf;
 use pyo3::buffer::PyBuffer;
@@ -65,8 +65,10 @@ fn build_options(
     cavity: bool,
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
+    backend: &str,
 ) -> PyResult<RenderOptions> {
     let aa_mode = AaMode::from_level(ssaa_level).map_err(PyValueError::new_err)?;
+    let render_backend = RenderBackend::from_name(backend).map_err(PyValueError::new_err)?;
     let mut opts = RenderOptions {
         width,
         height,
@@ -76,6 +78,7 @@ fn build_options(
         backface_culling,
         show_grid,
         cavity,
+        backend: render_backend,
         ..RenderOptions::default()
     };
     if let Some(bg) = background {
@@ -721,7 +724,7 @@ impl PyScene {
         Ok(dict.unbind())
     }
 
-    #[pyo3(signature = (views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+    #[pyo3(signature = (views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn render_views(
         &self,
@@ -737,6 +740,7 @@ impl PyScene {
         cavity: bool,
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
+        backend: &str,
     ) -> PyResult<Py<PyDict>> {
         let view_list = resolve_views(views)?;
         let opts = build_options(
@@ -750,6 +754,7 @@ impl PyScene {
             cavity,
             background,
             base_color,
+            backend,
         )?;
         let rendered = py
             .allow_threads(|| render_scene_views(&self.scene, &view_list, &opts))
@@ -757,7 +762,7 @@ impl PyScene {
         to_ordered_py_dict(py, rendered)
     }
 
-    #[pyo3(signature = (camera, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+    #[pyo3(signature = (camera, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn render_camera(
         &self,
@@ -773,6 +778,7 @@ impl PyScene {
         cavity: bool,
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
+        backend: &str,
     ) -> PyResult<Py<PyBytes>> {
         let spec = camera.spec.clone();
         let opts = build_options(
@@ -786,6 +792,7 @@ impl PyScene {
             cavity,
             background,
             base_color,
+            backend,
         )?;
         let bytes = py
             .allow_threads(|| render_single_camera(&self.scene, &spec, &opts))
@@ -793,7 +800,7 @@ impl PyScene {
         bytes_to_py(py, &bytes)
     }
 
-    #[pyo3(signature = (cameras, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+    #[pyo3(signature = (cameras, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn render_cameras(
         &self,
@@ -809,6 +816,7 @@ impl PyScene {
         cavity: bool,
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
+        backend: &str,
     ) -> PyResult<Py<PyDict>> {
         let cam_list: Vec<(String, CameraSpec)> = cameras
             .into_iter()
@@ -825,6 +833,7 @@ impl PyScene {
             cavity,
             background,
             base_color,
+            backend,
         )?;
         let rendered = py
             .allow_threads(|| render_scene_cameras(&self.scene, &cam_list, &opts))
@@ -832,7 +841,7 @@ impl PyScene {
         to_ordered_py_dict(py, rendered)
     }
 
-    #[pyo3(signature = (views=None, panel_width=512, panel_height=512, padding=0.15, ssaa=None, color_by_part=true, show_labels=true, show_grid=true, backface_culling=false, cavity=true, background=None, base_color=None))]
+    #[pyo3(signature = (views=None, panel_width=512, panel_height=512, padding=0.15, ssaa=None, color_by_part=true, show_labels=true, show_grid=true, backface_culling=false, cavity=true, background=None, base_color=None, backend="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn render_blueprint(
         &self,
@@ -849,6 +858,7 @@ impl PyScene {
         cavity: bool,
         background: Option<[u8; 3]>,
         base_color: Option<[u8; 3]>,
+        backend: &str,
     ) -> PyResult<Py<PyBytes>> {
         let panel_views: [String; 4] = match views {
             Some(v) => {
@@ -872,6 +882,7 @@ impl PyScene {
             cavity,
             background,
             base_color,
+            backend,
         )?;
         let bytes = py
             .allow_threads(|| render_blueprint_sheet(&self.scene, &panel_views, &opts, show_labels))
@@ -882,7 +893,7 @@ impl PyScene {
 
 /// Render a single triangle mesh `(vertices, triangles)` into orthographic PNG views.
 #[pyfunction]
-#[pyo3(signature = (vertices, triangles, views=None, width=512, height=512, padding=0.15, ssaa=None, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+#[pyo3(signature = (vertices, triangles, views=None, width=512, height=512, padding=0.15, ssaa=None, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn render(
     py: Python<'_>,
@@ -898,6 +909,7 @@ fn render(
     cavity: bool,
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
+    backend: &str,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
     let opts = build_options(
@@ -911,6 +923,7 @@ fn render(
         cavity,
         background,
         base_color,
+        backend,
     )?;
     let verts = extract_vertices_any(py, vertices)?;
     let tris = extract_triangles_any(py, triangles)?;
@@ -925,7 +938,7 @@ fn render(
 
 /// Render multiple parts `[(vertices, triangles), ...]` in one shared scale.
 #[pyfunction]
-#[pyo3(signature = (parts, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=true, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+#[pyo3(signature = (parts, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=true, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn render_parts(
     py: Python<'_>,
@@ -941,6 +954,7 @@ fn render_parts(
     cavity: bool,
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
+    backend: &str,
 ) -> PyResult<Py<PyDict>> {
     if parts.is_empty() {
         return Err(PyValueError::new_err("parts cannot be empty"));
@@ -957,6 +971,7 @@ fn render_parts(
         cavity,
         background,
         base_color,
+        backend,
     )?;
     let mut extracted = Vec::with_capacity(parts.len());
     for (v_obj, t_obj) in parts {
@@ -975,7 +990,7 @@ fn render_parts(
 
 /// Render a `.3mf` file from disk into orthographic PNG views (streams directly from File).
 #[pyfunction]
-#[pyo3(signature = (path, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+#[pyo3(signature = (path, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn render_3mf(
     py: Python<'_>,
@@ -991,6 +1006,7 @@ fn render_3mf(
     cavity: bool,
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
+    backend: &str,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
     let opts = build_options(
@@ -1004,6 +1020,7 @@ fn render_3mf(
         cavity,
         background,
         base_color,
+        backend,
     )?;
     let rendered = py.allow_threads(move || {
         let file = File::open(&path).map_err(PyErr::from)?;
@@ -1015,7 +1032,7 @@ fn render_3mf(
 
 /// Render a `.3mf` archive directly from in-memory bytes (`Model3MF.bytes`).
 #[pyfunction]
-#[pyo3(signature = (data, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
+#[pyo3(signature = (data, views=None, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None, backend="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn render_3mf_bytes(
     py: Python<'_>,
@@ -1031,6 +1048,7 @@ fn render_3mf_bytes(
     cavity: bool,
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
+    backend: &str,
 ) -> PyResult<Py<PyDict>> {
     let holder = BytesHolder::from_py(data)?;
     let view_list = resolve_views(views)?;
@@ -1045,6 +1063,7 @@ fn render_3mf_bytes(
         cavity,
         background,
         base_color,
+        backend,
     )?;
     let rendered = match holder {
         BytesHolder::PyImmutable(pb) => {

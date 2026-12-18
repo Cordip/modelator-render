@@ -38,6 +38,7 @@ def render(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]:
     """Render a triangle mesh into orthographic PNG views.
 
@@ -80,6 +81,7 @@ def render(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -96,6 +98,7 @@ def render_parts(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]:
     """Render multiple parts ``[(vertices, triangles), ...]`` or spec ``Part`` dicts in one shared scale."""
     view_list = _validate_views_arg(views)
@@ -112,6 +115,7 @@ def render_parts(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -128,6 +132,7 @@ def render_3mf(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` file from disk into orthographic PNG views."""
     view_list = _validate_views_arg(views)
@@ -144,6 +149,7 @@ def render_3mf(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -160,6 +166,7 @@ def render_3mf_bytes(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` archive directly from in-memory bytes (``Model3MF.bytes``)."""
     view_list = _validate_views_arg(views)
@@ -177,6 +184,7 @@ def render_3mf_bytes(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -194,6 +202,7 @@ def render_camera(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> bytes:
     """One-shot free-camera render for a single mesh."""
     return Scene.from_mesh(vertices, triangles).render_camera(
@@ -207,6 +216,7 @@ def render_camera(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -224,6 +234,7 @@ def render_cameras(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]:
     """One-shot parallel multi-camera render for a single mesh."""
     return Scene.from_mesh(vertices, triangles).render_cameras(
@@ -237,6 +248,7 @@ def render_cameras(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )
 
 
@@ -255,6 +267,7 @@ def render_blueprint(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> bytes:
     """Render a combined 2x2 engineering drawing PNG from a ``Scene``, ``.3mf`` path, or bytes."""
     if isinstance(source, Scene):
@@ -276,4 +289,5 @@ def render_blueprint(
         cavity=cavity,
         background=background,
         base_color=base_color,
+        backend=backend,
     )

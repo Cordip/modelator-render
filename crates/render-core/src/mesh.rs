@@ -1,4 +1,30 @@
+use std::sync::OnceLock;
+
+use crate::bvh::Bvh4;
 use crate::math::{Aabb, Affine3MF, Vec3};
+use crate::meshlet::MeshletIndex;
+
+/// Lazily initialized, thread-safe acceleration structures cached on `Scene`.
+#[derive(Default)]
+pub(crate) struct SceneAccel {
+    pub meshlets: OnceLock<Option<MeshletIndex>>,
+    pub bvh4: OnceLock<Option<Bvh4>>,
+}
+
+impl Clone for SceneAccel {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for SceneAccel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneAccel")
+            .field("meshlets_ready", &self.meshlets.get().is_some())
+            .field("bvh4_ready", &self.bvh4.get().is_some())
+            .finish()
+    }
+}
 
 /// Contiguous slice of triangles and vertices belonging to a single logical part.
 #[derive(Clone, Debug)]
@@ -18,6 +44,7 @@ pub struct Scene {
     pub indices: Vec<[u32; 3]>,
     pub parts: Vec<PartSpan>,
     pub aabb: Aabb,
+    pub(crate) accel: SceneAccel,
 }
 
 /// Validate a triangle whose vertices have already been verified finite.
@@ -164,6 +191,7 @@ impl Scene {
                 name,
             }],
             aabb,
+            accel: SceneAccel::default(),
         })
     }
 
@@ -293,6 +321,7 @@ impl Scene {
                     part_index,
                     name,
                 });
+                self.accel = SceneAccel::default();
                 Ok(())
             }
             Err(err) => {
@@ -357,10 +386,45 @@ impl Scene {
             .filter_map(|p| p.name.as_ref())
             .map(|s| s.capacity())
             .sum();
+        let meshlet_bytes = self
+            .accel
+            .meshlets
+            .get()
+            .and_then(|o| o.as_ref())
+            .map_or(0, |m| m.memory_bytes());
+        let bvh_bytes = self
+            .accel
+            .bvh4
+            .get()
+            .and_then(|o| o.as_ref())
+            .map_or(0, |b| b.memory_bytes());
         self.vertices.capacity() * std::mem::size_of::<[f32; 3]>()
             + self.indices.capacity() * std::mem::size_of::<[u32; 3]>()
             + self.parts.capacity() * std::mem::size_of::<PartSpan>()
             + name_bytes
+            + meshlet_bytes
+            + bvh_bytes
+    }
+
+    /// Lazily build and cache spatial meshlets (for scenes with >= `MESHLET_MIN_TRIS` triangles).
+    pub(crate) fn get_or_build_meshlets(&self) -> Option<&MeshletIndex> {
+        self.accel
+            .meshlets
+            .get_or_init(|| MeshletIndex::build(&self.vertices, &self.indices, &self.parts, &self.aabb))
+            .as_ref()
+    }
+
+    /// Lazily build and cache the pure-Rust 4-wide SIMD BVH4 acceleration structure.
+    pub(crate) fn get_or_build_bvh4(&self) -> Option<&Bvh4> {
+        self.accel
+            .bvh4
+            .get_or_init(|| Bvh4::build(self))
+            .as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn has_bvh4_cached(&self) -> bool {
+        self.accel.bvh4.get().and_then(|o| o.as_ref()).is_some()
     }
 
     /// Detect potential Z-fighting: near-coplanar overlapping triangles from different parts

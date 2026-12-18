@@ -125,6 +125,7 @@ class NativeScene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> dict[str, bytes]: ...
 
     def render_camera(
@@ -140,6 +141,7 @@ class NativeScene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> bytes: ...
 
     def render_cameras(
@@ -155,6 +157,7 @@ class NativeScene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> dict[str, bytes]: ...
 
     def render_blueprint(
@@ -171,6 +174,7 @@ class NativeScene:
         cavity: bool = True,
         background: RGB | None = None,
         base_color: RGB | None = None,
+        backend: str = "auto",
     ) -> bytes: ...
 
 
@@ -187,6 +191,7 @@ def render(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]: ...
 
 
@@ -203,6 +208,7 @@ def render_parts(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]: ...
 
 
@@ -219,6 +225,7 @@ def render_3mf(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]: ...
 
 
@@ -235,4 +242,5 @@ def render_3mf_bytes(
     cavity: bool = True,
     background: RGB | None = None,
     base_color: RGB | None = None,
+    backend: str = "auto",
 ) -> dict[str, bytes]: ...

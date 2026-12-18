@@ -1186,3 +1186,113 @@ def test_regression_p2_21_23_24_and_p3_02_05_misc_contracts() -> None:
     bp = Scene.from_mesh(box_v, box_t).render_blueprint(panel_width=512, panel_height=48, show_labels=True)
     assert bp.startswith(b"\x89PNG\r\n\x1a\n")
 
+
+def test_bvh4_and_raster_backend_parity_and_meshlets() -> None:
+    """Verify BVH4 ray-caster matches the fixed-point VisBuf SIMD rasterizer closely across
+    ortho, perspective, multi-part assemblies, backface culling, grid, cavity, and blueprints,
+    and that meshlet culling on >4096-tri dense meshes preserves full silhouette + determinism."""
+    import math
+
+    # 1. Multi-part assembly (L-bracket): compare raster vs bvh4 pixel-by-pixel.
+    scene = Scene.from_parts(mr.models.make_l_bracket())
+    for ssaa in (1, 2, 4):
+        for cull in (False, True):
+            r_png = scene.render_views(
+                ["iso"], width=160, height=160, ssaa=ssaa, color_by_part=True,
+                backface_culling=cull, cavity=True, backend="raster",
+            )["iso"]
+            b_png = scene.render_views(
+                ["iso"], width=160, height=160, ssaa=ssaa, color_by_part=True,
+                backface_culling=cull, cavity=True, backend="bvh4",
+            )["iso"]
+            rw, rh, r_rgb = decode_png_rgb(r_png)
+            bw, bh, b_rgb = decode_png_rgb(b_png)
+            assert (rw, rh) == (bw, bh) == (160, 160)
+            diff_px = 0
+            for y in range(rh):
+                for x in range(rw):
+                    p1 = get_pixel(r_rgb, rw, x, y)
+                    p2 = get_pixel(b_rgb, bw, x, y)
+                    if max(abs(p1[0] - p2[0]), abs(p1[1] - p2[1]), abs(p1[2] - p2[2])) > 20:
+                        diff_px += 1
+            # Only subpixel silhouette tie-breaks can differ slightly (<1% of image).
+            assert diff_px < rw * rh * 0.01, f"raster vs bvh4 diverged on {diff_px} px (ssaa={ssaa}, cull={cull})"
+
+    # Perspective + Blueprint on BVH4
+    cam = Camera.orbit(35, 25, projection="perspective")
+    r_p = scene.render_camera(cam, width=160, height=160, ssaa=2, color_by_part=True, backend="raster")
+    b_p = scene.render_camera(cam, width=160, height=160, ssaa=2, color_by_part=True, backend="bvh4")
+    rw, rh, r_rgb = decode_png_rgb(r_p)
+    bw, bh, b_rgb = decode_png_rgb(b_p)
+    diff_px = sum(
+        1
+        for y in range(rh)
+        for x in range(rw)
+        if max(
+            abs(get_pixel(r_rgb, rw, x, y)[k] - get_pixel(b_rgb, bw, x, y)[k])
+            for k in range(3)
+        ) > 25
+    )
+    assert diff_px < rw * rh * 0.015
+
+    bp_bvh = scene.render_blueprint(panel_width=160, panel_height=160, ssaa=2, show_grid=True, backend="bvh4")
+    assert bp_bvh.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 2. Dense sphere (> 4096 tris) exercises meshlet frustum + normal-cone culling + Early-Z + determinism.
+    rings, segs = 48, 96
+    verts, tris = [[0.0, 0.0, 50.0]], []
+    for r in range(1, rings):
+        th = math.pi * r / rings
+        z = 50.0 * math.cos(th)
+        rad = 50.0 * math.sin(th)
+        for s in range(segs):
+            ph = 2.0 * math.pi * s / segs
+            verts.append([rad * math.cos(ph), rad * math.sin(ph), z])
+    verts.append([0.0, 0.0, -50.0])
+    bot = len(verts) - 1
+    for s in range(segs):
+        s2 = (s + 1) % segs
+        tris.append([0, 1 + s, 1 + s2])
+    for r in range(rings - 2):
+        r0 = 1 + r * segs
+        r1 = r0 + segs
+        for s in range(segs):
+            s2 = (s + 1) % segs
+            tris.append([r0 + s, r1 + s, r1 + s2])
+            tris.append([r0 + s, r1 + s2, r0 + s2])
+    last = 1 + (rings - 2) * segs
+    for s in range(segs):
+        s2 = (s + 1) % segs
+        tris.append([last + s, bot, last + s2])
+
+    sphere = Scene.from_mesh(verts, tris)
+    assert sphere.triangle_count > 4096
+
+    # Exact determinism across repeated renders
+    p1 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")["iso"]
+    p2 = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=True, backend="raster")["iso"]
+    assert p1 == p2
+
+    # Backface-culled meshlets vs non-culled closed sphere must match closely (zero holes from cone cull!)
+    p_nocull = sphere.render_views(["iso"], width=192, height=192, ssaa=2, backface_culling=False, backend="raster")["iso"]
+    w, h, rgb_c = decode_png_rgb(p1)
+    _, _, rgb_n = decode_png_rgb(p_nocull)
+    holes = sum(
+        1
+        for y in range(h)
+        for x in range(w)
+        if get_pixel(rgb_n, w, x, y) != DEFAULT_BG and get_pixel(rgb_c, w, x, y) == DEFAULT_BG
+    )
+    assert holes == 0, f"Meshlet normal-cone culling dropped {holes} visible front-facing pixels!"
+
+    # Guard-band clipping: extreme zoom in on sphere (vertices far outside +/-16384 px)
+    zoom_cam = Camera.orbit(35, 25, projection="orthographic", zoom=500.0)
+    z_png = sphere.render_camera(zoom_cam, width=96, height=96, ssaa=2, backend="raster")
+    zw, zh, z_rgb = decode_png_rgb(z_png)
+    assert count_non_bg(z_rgb) == zw * zh
+
+    # Invalid backend rejected
+    with pytest.raises(ValueError, match="Unknown backend"):
+        scene.render_views(["front"], backend="vulkan")
+
+
