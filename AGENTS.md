@@ -7,7 +7,7 @@ Guide for AI coding agents working in this repository.
 - `crates/render-core/` — Pure-Rust CPU rendering core (`modelator-render-core`, **0 C/C++ deps, 0 PyO3 deps**):
   - `src/math.rs`, `src/mesh.rs`, `src/camera.rs`, `src/threemf.rs`
   - `src/rasterizer.rs`, `src/tile_rast.rs`, `src/simd_rast.rs`, `src/meshlet.rs`, `src/bvh.rs`
-  - `src/grid.rs`, `src/font.rs` (original SDF vector font — zero third-party font files), `src/png_stream.rs`
+  - `src/grid.rs`, `src/font.rs` (original filled-Bézier outline font — zero third-party font files), `src/png_stream.rs`
 - `packages/modelator-render/` — PyO3 (`abi3-py311`) Python package + CLI:
   - `src/lib.rs` — Thin PyO3 bindings releasing the GIL (`py.allow_threads`) on all heavy operations
   - `python/modelator_render/` — Typed Python wrapper (`Scene`, `Camera`, `Light`, `ClipPlane`, `models`, `cli`, `_native.pyi`, `py.typed`)

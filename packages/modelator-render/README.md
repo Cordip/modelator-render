@@ -4,7 +4,7 @@ Fast, low-memory **pure-CPU** `.3mf` and triangle mesh renderer for Python and A
 
 ## Highlights
 
-- **Engineering CAD blueprints**: orthographic `front`, `right`, `top`, `iso` views sharing one exact millimeter scale, plus a 2×2 `render_blueprint` sheet with automatic millimeter coordinate grid (`X=0, Y=0, Z=0` axes + edge rulers) and an original pure-Rust SDF vector font.
+- **Engineering CAD blueprints**: orthographic `front`, `right`, `top`, `iso` views sharing one exact millimeter scale, plus a 2×2 `render_blueprint` sheet with automatic millimeter coordinate grid (`X=0, Y=0, Z=0` axes + edge rulers) and an original pure-Rust filled-Bézier outline font.
 - **Free agent cameras, custom lighting & cross-sections**: `Camera.look_at`, `Camera.orbit`, `Camera.focus_box`, `Camera.preset`, studio/custom `Light` rigs, and 3D `ClipPlane` section cuts with interior backface shading.
 - **Dual pure-Rust backends**: streaming SIMD Visibility-Buffer rasterizer (fixed-point `26.6`, RGSS-4 / 4×4 SSAA, meshlets, Early-Z, CAD Cavity) + pure-Rust 4-wide SIMD `BVH4` ray-caster for multi-million-triangle meshes (`O(W)` streaming PNG output).
 - **Strict 3MF I/O, embedded colors & geometry audit**: streaming `.3mf` import/export (`verify=True` round-trip checks), `<basematerials>` + `<m:colorgroup>` embedded color support, and 3D coplanar Z-fighting detector (`Scene.detect_z_fighting`).

@@ -79,7 +79,7 @@
 ## Возможности
 
 - **Чертёжный рендер (3 проекции в едином масштабе)** — `front`, `right`, `top` (+ `back`, `left`, `bottom`, `iso`, `iso_back`) в правой системе координат с осью **Z вверх** (миллиметры).
-- **Сводный чертёжный лист 2×2 (`render_blueprint`)** — `FRONT | RIGHT / TOP | ISO` с бледной миллиметровой сеткой (`show_grid=True`, автошаг `1 / 2 / 5 × 10^k` мм, оси `X=0/Y=0/Z=0`, линейки и габариты) и **собственным векторным SDF-шрифтом** на чистом Rust (без сторонних `.ttf` и системных шрифтов).
+- **Сводный чертёжный лист 2×2 (`render_blueprint`)** — `FRONT | RIGHT / TOP | ISO` с бледной миллиметровой сеткой (`show_grid=True`, автошаг `1 / 2 / 5 × 10^k` мм, оси `X=0/Y=0/Z=0`, линейки и габариты) и **собственным контурным шрифтом на кривых Безье** на чистом Rust (с хинтингом для мелких линеек, без сторонних `.ttf` и системных шрифтов).
 - **Свободная камера для ИИ-агента (`Camera`)** — `Camera.look_at`, `Camera.orbit`, `Camera.focus_box` (авто-зум на стык `Joint = {min, max}`), `Camera.preset`.
 - **Кастомный свет (`Light`) и 3D-сечения (`ClipPlane`)** — пресеты освещения (`cad`, `top`, `front`, `dramatic`, `flat`) или произвольный свет в координатах камеры / мира, а также разрез модели плоскостью (`ClipPlane.axis("y", 0.0)`, `ClipPlane.from_point_normal(...)`) с выделением внутренних стенок — работают одинаково в `raster` и `bvh4`.
 - **Строгая работа с `.3mf`, цветами и геометрией**:
@@ -219,7 +219,7 @@ modelator-render/
 ├── .agents/skills/modelator-render/  # Agent Skill (SKILL.md + references) для ИИ-агентов
 ├── .github/workflows/                # ci.yml (PR/push проверки) и release.yml (колёса + PyPI)
 ├── Cargo.toml / pyproject.toml       # Dual Workspace (Cargo + uv), единая версия 0.3.0
-├── crates/render-core/               # Чистое Rust-ядро (0 C/C++ deps, собственный SDF-шрифт, BVH4, 3MF)
+├── crates/render-core/               # Чистое Rust-ядро (0 C/C++ deps, собственный Bézier-шрифт, BVH4, 3MF)
 ├── packages/modelator-render/        # Python-пакет PyO3 abi3-py311 + CLI + тесты pytest
 ├── examples/                         # Примеры API (01..04), low_poly/ (Python) и high_poly/ (Blender)
 ├── assets/                           # Витрина превью (Blender vs modelator, blueprint 2×2; без .3mf в Git)
