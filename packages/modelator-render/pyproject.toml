@@ -15,6 +15,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.scripts]
+modelator-render = "modelator_render.cli:main"
+
 [tool.maturin]
 python-source = "python"
 module-name = "modelator_render._native"

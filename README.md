@@ -60,6 +60,8 @@
 
 ```text
 modelator/
+├── .agents/
+│   └── skills/modelator-render/    # Agent Skill (SKILL.md + references) для ИИ-агентов
 ├── Cargo.toml                      # Root Cargo workspace (crates/*, packages/*)
 ├── pyproject.toml                  # Root uv workspace (packages/*)
 ├── crates/
@@ -268,6 +270,41 @@ shots = scene.render_cameras(
     color_by_part=True,
 )
 ```
+
+---
+
+## CLI-инструмент (`uv tool`) и Agent Skill
+
+Пакет поставляется с консольной утилитой `modelator-render` (компактный TOON-вывод на `stdout`, коды возврата `0`/`1`/`2`) и готовым **Agent Skill** ([`.agents/skills/modelator-render/SKILL.md`](.agents/skills/modelator-render/SKILL.md)), чтобы любой ИИ-агент мог сам инспектировать и рендерить `.3mf`-модели через shell.
+
+### Установка как глобальный CLI-инструмент
+
+```bash
+# Из локального клона репозитория:
+uv tool install ./packages/modelator-render
+
+# Или напрямую из GitHub (нужен Rust >= 1.88):
+uv tool install "git+https://github.com/Cordip/modelator.git#subdirectory=packages/modelator-render"
+```
+
+### Основные команды CLI
+
+```bash
+modelator-render inspect model.3mf --z-fighting
+modelator-render blueprint model.3mf --out sheet.png
+modelator-render views model.3mf --out renders/ --views front,right,top,iso --grid
+modelator-render camera model.3mf --out joint.png --mode focus-box --box-min -20,-15,90 --box-max 20,15,120 --projection ortho
+modelator-render check model.3mf
+```
+
+### Подключение скилла для ИИ-агента
+
+- Внутри этого репозитория скилл [`.agents/skills/modelator-render/SKILL.md`](.agents/skills/modelator-render/SKILL.md) подхватывается автоматически (Antigravity / Codex / Claude Code / OpenCode).
+- Чтобы сделать скилл доступным во **всех** проектах на машине, скопируйте или подключите его глобально:
+  ```bash
+  # Например, через npx skills или симлинк в ~/.agents/skills/:
+  ln -s "$(pwd)/.agents/skills/modelator-render" ~/.agents/skills/modelator-render
+  ```
 
 ---
 
