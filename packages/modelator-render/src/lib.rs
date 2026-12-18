@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::path::PathBuf;
 
 use modelator_render_core::camera::{CameraSpec, ProjectionMode};
 use modelator_render_core::math::Vec3;
@@ -9,9 +10,9 @@ use modelator_render_core::rasterizer::{
 };
 use modelator_render_core::threemf;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyMemoryView};
 
 fn resolve_views(views: Option<Vec<String>>) -> PyResult<Vec<String>> {
     match views {
@@ -31,6 +32,15 @@ fn parse_projection(name: &str) -> PyResult<ProjectionMode> {
     }
 }
 
+/// Fallible `PyBytes` creation that raises Python `MemoryError` on allocation failure instead of panicking.
+fn bytes_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
+    let pb = PyBytes::new_bound_with(py, data.len(), |dst| {
+        dst.copy_from_slice(data);
+        Ok(())
+    })?;
+    Ok(pb.unbind())
+}
+
 /// Convert ordered `(name, png_bytes)` pairs into a Python `dict[str, bytes]` preserving order.
 fn to_ordered_py_dict(
     py: Python<'_>,
@@ -38,7 +48,7 @@ fn to_ordered_py_dict(
 ) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new_bound(py);
     for (name, bytes) in rendered {
-        dict.set_item(name, PyBytes::new_bound(py, &bytes))?;
+        dict.set_item(name, bytes_to_py(py, &bytes)?)?;
     }
     Ok(dict.unbind())
 }
@@ -94,6 +104,339 @@ fn parse_ssaa_arg(obj: &Bound<'_, PyAny>) -> PyResult<u8> {
     Err(PyValueError::new_err(
         "ssaa must be a bool or int (1, 2, or 4)",
     ))
+}
+
+fn parse_ssaa_opt(ssaa: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
+    match ssaa {
+        Some(v) => parse_ssaa_arg(v),
+        None => Ok(2),
+    }
+}
+
+/// Inspect a Python buffer's `struct` format string for strict native-endian `expected_code`
+/// (`'f'` for `float32`, `'I'` for `uint32`).
+///
+/// Explicitly avoids PyO3 0.22's inverted `is_matching_endian` check (which rejects `<f` and
+/// accepts `>f` on little-endian hosts!) and supports unaligned C-contiguous byte views safely.
+fn check_native_buffer_format(fmt: &str, expected_code: char, label: &str) -> PyResult<bool> {
+    let mut chars = fmt.chars();
+    let Some(first) = chars.next() else {
+        return Ok(false);
+    };
+    let (prefix, rest) = match first {
+        '@' | '=' | '<' | '>' | '!' => (Some(first), chars.as_str()),
+        _ => (None, fmt),
+    };
+    if rest.len() != 1 || rest.chars().next() != Some(expected_code) {
+        return Ok(false);
+    }
+    let is_wrong_endian = match prefix {
+        None | Some('@') | Some('=') => false,
+        Some('<') => !cfg!(target_endian = "little"),
+        Some('>') | Some('!') => cfg!(target_endian = "little"),
+        _ => true,
+    };
+    if is_wrong_endian {
+        return Err(PyValueError::new_err(format!(
+            "Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
+        )));
+    }
+    Ok(true)
+}
+
+/// Extract a C-contiguous native-endian `float32` buffer directly into `Vec<[f32; 3]>` in a
+/// single allocation (zero intermediate flat `Vec<f32>` copy, alignment-safe, endian-safe).
+/// Returns `Ok(None)` if `obj` is not a buffer of format `f` (so callers can fall back to sequences).
+fn try_extract_f32_triples_from_buffer(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    label: &str,
+    strict: bool,
+) -> PyResult<Option<Vec<[f32; 3]>>> {
+    let mv = match PyMemoryView::from_bound(obj) {
+        Ok(m) => m,
+        Err(_) if !strict => return Ok(None),
+        Err(e) => {
+            return Err(PyValueError::new_err(format!(
+                "{label} must export the Python buffer protocol: {e}"
+            )));
+        }
+    };
+
+    let fmt: String = mv.getattr("format")?.extract()?;
+    if !check_native_buffer_format(&fmt, 'f', label)? {
+        if strict {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer must have native float32 format ('f'), got '{fmt}'"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let c_contig: bool = mv.getattr("c_contiguous")?.extract()?;
+    if !c_contig {
+        return Err(PyValueError::new_err(format!(
+            "{label} buffer must be C-contiguous"
+        )));
+    }
+    let shape: Vec<usize> = mv.getattr("shape")?.extract()?;
+    let n_triples = match shape.len() {
+        1 => {
+            if shape[0] % 3 != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "1D {label} buffer length must be a multiple of 3, got {}",
+                    shape[0]
+                )));
+            }
+            shape[0] / 3
+        }
+        2 => {
+            if shape[1] != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "2D {label} buffer must have shape (N, 3), got ({}, {})",
+                    shape[0], shape[1]
+                )));
+            }
+            shape[0]
+        }
+        ndim => {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer must be 1D (3*N,) or 2D (N, 3), got {ndim}D"
+            )));
+        }
+    };
+
+    let raw_mv = mv.call_method1("cast", ("B",))?;
+    let buf: PyBuffer<u8> = PyBuffer::get_bound(&raw_mv)?;
+    let expected_bytes = n_triples
+        .checked_mul(12)
+        .ok_or_else(|| PyValueError::new_err(format!("{label} buffer byte length overflow")))?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(n_triples)
+        .map_err(|_| PyValueError::new_err(format!("Out of memory allocating {label}")))?;
+
+    if let Some(slice) = buf.as_slice(py) {
+        if slice.len() != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer byte size mismatch (expected {expected_bytes}, got {})",
+                slice.len()
+            )));
+        }
+        out.extend(slice.chunks_exact(12).map(|chunk| {
+            [
+                f32::from_ne_bytes([
+                    chunk[0].get(),
+                    chunk[1].get(),
+                    chunk[2].get(),
+                    chunk[3].get(),
+                ]),
+                f32::from_ne_bytes([
+                    chunk[4].get(),
+                    chunk[5].get(),
+                    chunk[6].get(),
+                    chunk[7].get(),
+                ]),
+                f32::from_ne_bytes([
+                    chunk[8].get(),
+                    chunk[9].get(),
+                    chunk[10].get(),
+                    chunk[11].get(),
+                ]),
+            ]
+        }));
+    } else {
+        let raw = buf.to_vec(py)?;
+        if raw.len() != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer byte size mismatch (expected {expected_bytes}, got {})",
+                raw.len()
+            )));
+        }
+        for chunk in raw.chunks_exact(12) {
+            let x = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let y = f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let z = f32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            out.push([x, y, z]);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Extract a C-contiguous native-endian `uint32` buffer directly into `Vec<[u32; 3]>` in a
+/// single allocation (zero intermediate flat `Vec<u32>` copy, alignment-safe, endian-safe).
+fn try_extract_u32_triples_from_buffer(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    label: &str,
+    strict: bool,
+) -> PyResult<Option<Vec<[u32; 3]>>> {
+    let mv = match PyMemoryView::from_bound(obj) {
+        Ok(m) => m,
+        Err(_) if !strict => return Ok(None),
+        Err(e) => {
+            return Err(PyValueError::new_err(format!(
+                "{label} must export the Python buffer protocol: {e}"
+            )));
+        }
+    };
+
+    let fmt: String = mv.getattr("format")?.extract()?;
+    if !check_native_buffer_format(&fmt, 'I', label)? {
+        if strict {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer must have native uint32 format ('I'), got '{fmt}'"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let c_contig: bool = mv.getattr("c_contiguous")?.extract()?;
+    if !c_contig {
+        return Err(PyValueError::new_err(format!(
+            "{label} buffer must be C-contiguous"
+        )));
+    }
+    let shape: Vec<usize> = mv.getattr("shape")?.extract()?;
+    let n_triples = match shape.len() {
+        1 => {
+            if shape[0] % 3 != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "1D {label} buffer length must be a multiple of 3, got {}",
+                    shape[0]
+                )));
+            }
+            shape[0] / 3
+        }
+        2 => {
+            if shape[1] != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "2D {label} buffer must have shape (N, 3), got ({}, {})",
+                    shape[0], shape[1]
+                )));
+            }
+            shape[0]
+        }
+        ndim => {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer must be 1D (3*N,) or 2D (N, 3), got {ndim}D"
+            )));
+        }
+    };
+
+    let raw_mv = mv.call_method1("cast", ("B",))?;
+    let buf: PyBuffer<u8> = PyBuffer::get_bound(&raw_mv)?;
+    let expected_bytes = n_triples
+        .checked_mul(12)
+        .ok_or_else(|| PyValueError::new_err(format!("{label} buffer byte length overflow")))?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(n_triples)
+        .map_err(|_| PyValueError::new_err(format!("Out of memory allocating {label}")))?;
+
+    if let Some(slice) = buf.as_slice(py) {
+        if slice.len() != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer byte size mismatch (expected {expected_bytes}, got {})",
+                slice.len()
+            )));
+        }
+        out.extend(slice.chunks_exact(12).map(|chunk| {
+            [
+                u32::from_ne_bytes([
+                    chunk[0].get(),
+                    chunk[1].get(),
+                    chunk[2].get(),
+                    chunk[3].get(),
+                ]),
+                u32::from_ne_bytes([
+                    chunk[4].get(),
+                    chunk[5].get(),
+                    chunk[6].get(),
+                    chunk[7].get(),
+                ]),
+                u32::from_ne_bytes([
+                    chunk[8].get(),
+                    chunk[9].get(),
+                    chunk[10].get(),
+                    chunk[11].get(),
+                ]),
+            ]
+        }));
+    } else {
+        let raw = buf.to_vec(py)?;
+        if raw.len() != expected_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{label} buffer byte size mismatch (expected {expected_bytes}, got {})",
+                raw.len()
+            )));
+        }
+        for chunk in raw.chunks_exact(12) {
+            let a = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let b = u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let c = u32::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            out.push([a, b, c]);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Extract vertices from either a native `float32` buffer OR a Python sequence of `[x, y, z]`.
+fn extract_vertices_any(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f32; 3]>> {
+    if let Some(v) = try_extract_f32_triples_from_buffer(py, obj, "vertices", false)? {
+        return Ok(v);
+    }
+    obj.extract::<Vec<[f32; 3]>>()
+}
+
+/// Extract triangles from either a native `uint32` buffer OR a Python sequence of `[i0, i1, i2]`.
+fn extract_triangles_any(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[u32; 3]>> {
+    if let Some(t) = try_extract_u32_triples_from_buffer(py, obj, "triangles", false)? {
+        return Ok(t);
+    }
+    obj.extract::<Vec<[u32; 3]>>()
+}
+
+/// Extract immutable `Py<PyBytes>` (zero-copy across `allow_threads`) or snapshot a bytes-like object.
+enum BytesHolder {
+    PyImmutable(Py<PyBytes>),
+    Owned(Vec<u8>),
+}
+
+impl BytesHolder {
+    fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(pb) = obj.downcast::<PyBytes>() {
+            return Ok(Self::PyImmutable(pb.clone().unbind()));
+        }
+        let slice: &[u8] = obj.extract().map_err(|_| {
+            PyTypeError::new_err("Expected bytes, bytearray, or bytes-like object")
+        })?;
+        Ok(Self::Owned(slice.to_vec()))
+    }
+}
+
+/// Build a `Scene` from extracted parts with zero extra copy in the single-part case.
+fn build_scene_from_parts(
+    mut parts: Vec<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+    names: Option<Vec<Option<String>>>,
+) -> Result<Scene, String> {
+    if parts.is_empty() {
+        return Err("parts cannot be empty".to_string());
+    }
+    if parts.len() == 1 {
+        let (verts, tris) = parts.pop().unwrap();
+        let pname = names.and_then(|mut ns| if !ns.is_empty() { ns.remove(0) } else { None });
+        return Scene::from_owned_mesh(verts, tris, 0, pname);
+    }
+    let mut s = Scene::new();
+    for (idx, (verts, tris)) in parts.into_iter().enumerate() {
+        let pname = names
+            .as_ref()
+            .and_then(|ns| ns.get(idx))
+            .and_then(|o| o.clone());
+        s.push_indexed_part(&verts, &tris, idx as u32, pname)?;
+    }
+    Ok(s)
 }
 
 /// Camera configuration for free-angle or blueprint rendering.
@@ -213,33 +556,35 @@ impl PyScene {
     #[pyo3(signature = (vertices, triangles, part_index=0, name=None))]
     fn from_mesh(
         py: Python<'_>,
-        vertices: Vec<[f32; 3]>,
-        triangles: Vec<[u32; 3]>,
+        vertices: &Bound<'_, PyAny>,
+        triangles: &Bound<'_, PyAny>,
         part_index: u32,
         name: Option<String>,
     ) -> PyResult<Self> {
+        let verts = extract_vertices_any(py, vertices)?;
+        let tris = extract_triangles_any(py, triangles)?;
         let scene = py
-            .allow_threads(|| Scene::from_owned_mesh(vertices, triangles, part_index, name))
+            .allow_threads(|| Scene::from_owned_mesh(verts, tris, part_index, name))
             .map_err(PyValueError::new_err)?;
         Ok(Self { scene })
     }
 
-    /// Single-copy ingestion from C-contiguous native-endian `float32` vertices and `uint32` indices.
+    /// Single-allocation ingestion from C-contiguous native-endian `float32` vertices and `uint32` indices.
     #[staticmethod]
     #[pyo3(signature = (vertices, triangles, part_index=0, name=None))]
     fn from_buffers(
         py: Python<'_>,
-        vertices: PyBuffer<f32>,
-        triangles: PyBuffer<u32>,
+        vertices: &Bound<'_, PyAny>,
+        triangles: &Bound<'_, PyAny>,
         part_index: u32,
         name: Option<String>,
     ) -> PyResult<Self> {
-        validate_buffer_shape(&vertices, "vertices")?;
-        validate_buffer_shape(&triangles, "triangles")?;
-        let verts_vec = vertices.to_vec(py)?;
-        let tris_vec = triangles.to_vec(py)?;
+        let verts = try_extract_f32_triples_from_buffer(py, vertices, "vertices", true)?
+            .ok_or_else(|| PyValueError::new_err("vertices must be a float32 buffer"))?;
+        let tris = try_extract_u32_triples_from_buffer(py, triangles, "triangles", true)?
+            .ok_or_else(|| PyValueError::new_err("triangles must be a uint32 buffer"))?;
         let scene = py
-            .allow_threads(|| Scene::from_flat_buffers(&verts_vec, &tris_vec, part_index, name))
+            .allow_threads(|| Scene::from_owned_mesh(verts, tris, part_index, name))
             .map_err(PyValueError::new_err)?;
         Ok(Self { scene })
     }
@@ -248,43 +593,47 @@ impl PyScene {
     #[pyo3(signature = (parts, names=None))]
     fn from_parts(
         py: Python<'_>,
-        parts: Vec<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+        parts: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
         names: Option<Vec<Option<String>>>,
     ) -> PyResult<Self> {
         if parts.is_empty() {
             return Err(PyValueError::new_err("parts cannot be empty"));
         }
+        let mut extracted = Vec::with_capacity(parts.len());
+        for (v_obj, t_obj) in parts {
+            let v = extract_vertices_any(py, &v_obj)?;
+            let t = extract_triangles_any(py, &t_obj)?;
+            extracted.push((v, t));
+        }
         let scene = py
-            .allow_threads(|| {
-                let mut s = Scene::new();
-                for (idx, (verts, tris)) in parts.into_iter().enumerate() {
-                    let pname = names
-                        .as_ref()
-                        .and_then(|ns| ns.get(idx))
-                        .and_then(|o| o.clone());
-                    s.push_indexed_part(&verts, &tris, idx as u32, pname)?;
-                }
-                Ok::<_, String>(s)
-            })
+            .allow_threads(|| build_scene_from_parts(extracted, names))
             .map_err(PyValueError::new_err)?;
         Ok(Self { scene })
     }
 
     #[staticmethod]
-    fn from_3mf(py: Python<'_>, path: String) -> PyResult<Self> {
-        let file = File::open(&path)?; // Preserves FileNotFoundError / PermissionError!
-        let scene = py
-            .allow_threads(|| threemf::parse_3mf_reader(file))
-            .map_err(PyValueError::new_err)?;
-        Ok(Self { scene })
+    fn from_3mf(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        // Open and parse completely outside the GIL while preserving exact OSError / FileNotFoundError!
+        let res = py.allow_threads(move || {
+            let file = File::open(&path).map_err(PyErr::from)?;
+            threemf::parse_3mf_reader(file).map_err(PyValueError::new_err)
+        });
+        Ok(Self { scene: res? })
     }
 
     #[staticmethod]
-    fn from_3mf_bytes(py: Python<'_>, data: &[u8]) -> PyResult<Self> {
-        let owned = data.to_vec();
-        let scene = py
-            .allow_threads(|| threemf::parse_3mf_bytes(&owned))
-            .map_err(PyValueError::new_err)?;
+    fn from_3mf_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let holder = BytesHolder::from_py(data)?;
+        let scene = match holder {
+            BytesHolder::PyImmutable(pb) => {
+                let slice: &[u8] = pb.as_bytes(py);
+                py.allow_threads(|| threemf::parse_3mf_bytes(slice))
+                    .map_err(PyValueError::new_err)?
+            }
+            BytesHolder::Owned(owned) => py
+                .allow_threads(|| threemf::parse_3mf_bytes(&owned))
+                .map_err(PyValueError::new_err)?,
+        };
         Ok(Self { scene })
     }
 
@@ -293,7 +642,14 @@ impl PyScene {
         let bytes = py
             .allow_threads(|| threemf::export_3mf_bytes(&self.scene, verify))
             .map_err(PyValueError::new_err)?;
-        Ok(PyBytes::new_bound(py, &bytes).unbind())
+        bytes_to_py(py, &bytes)
+    }
+
+    /// Stream-export directly to a `.3mf` file on disk (atomic temp + fsync + rename, no RAM copy of ZIP).
+    #[pyo3(signature = (path, verify=true))]
+    fn save_3mf(&self, py: Python<'_>, path: PathBuf, verify: bool) -> PyResult<()> {
+        py.allow_threads(|| threemf::export_3mf_file(&self.scene, &path, verify))
+            .map_err(PyValueError::new_err)
     }
 
     #[getter]
@@ -358,7 +714,9 @@ impl PyScene {
         dict.set_item("has_z_fighting", report.conflict_pairs > 0)?;
         dict.set_item("conflict_pairs", report.conflict_pairs)?;
         dict.set_item("part_pairs", report.part_pairs)?;
-        let bounds_py = report.bounds.map(|(mn, mx)| ((mn[0], mn[1], mn[2]), (mx[0], mx[1], mx[2])));
+        let bounds_py = report
+            .bounds
+            .map(|(mn, mx)| ((mn[0], mn[1], mn[2]), (mx[0], mx[1], mx[2])));
         dict.set_item("bounds", bounds_py)?;
         Ok(dict.unbind())
     }
@@ -381,15 +739,11 @@ impl PyScene {
         base_color: Option<[u8; 3]>,
     ) -> PyResult<Py<PyDict>> {
         let view_list = resolve_views(views)?;
-        let ssaa_level = match ssaa {
-            Some(v) => parse_ssaa_arg(v)?,
-            None => 2,
-        };
         let opts = build_options(
             width,
             height,
             padding,
-            ssaa_level,
+            parse_ssaa_opt(ssaa)?,
             color_by_part,
             backface_culling,
             show_grid,
@@ -421,15 +775,11 @@ impl PyScene {
         base_color: Option<[u8; 3]>,
     ) -> PyResult<Py<PyBytes>> {
         let spec = camera.spec.clone();
-        let ssaa_level = match ssaa {
-            Some(v) => parse_ssaa_arg(v)?,
-            None => 2,
-        };
         let opts = build_options(
             width,
             height,
             padding,
-            ssaa_level,
+            parse_ssaa_opt(ssaa)?,
             color_by_part,
             backface_culling,
             show_grid,
@@ -440,7 +790,7 @@ impl PyScene {
         let bytes = py
             .allow_threads(|| render_single_camera(&self.scene, &spec, &opts))
             .map_err(PyValueError::new_err)?;
-        Ok(PyBytes::new_bound(py, &bytes).unbind())
+        bytes_to_py(py, &bytes)
     }
 
     #[pyo3(signature = (cameras, width=512, height=512, padding=0.15, ssaa=None, color_by_part=false, backface_culling=false, show_grid=false, cavity=true, background=None, base_color=None))]
@@ -464,15 +814,11 @@ impl PyScene {
             .into_iter()
             .map(|(name, c)| (name, c.spec.clone()))
             .collect();
-        let ssaa_level = match ssaa {
-            Some(v) => parse_ssaa_arg(v)?,
-            None => 2,
-        };
         let opts = build_options(
             width,
             height,
             padding,
-            ssaa_level,
+            parse_ssaa_opt(ssaa)?,
             color_by_part,
             backface_culling,
             show_grid,
@@ -515,15 +861,11 @@ impl PyScene {
             }
             None => ["front".into(), "right".into(), "top".into(), "iso".into()],
         };
-        let ssaa_level = match ssaa {
-            Some(v) => parse_ssaa_arg(v)?,
-            None => 2,
-        };
         let opts = build_options(
             panel_width,
             panel_height,
             padding,
-            ssaa_level,
+            parse_ssaa_opt(ssaa)?,
             color_by_part,
             backface_culling,
             show_grid,
@@ -534,44 +876,8 @@ impl PyScene {
         let bytes = py
             .allow_threads(|| render_blueprint_sheet(&self.scene, &panel_views, &opts, show_labels))
             .map_err(PyValueError::new_err)?;
-        Ok(PyBytes::new_bound(py, &bytes).unbind())
+        bytes_to_py(py, &bytes)
     }
-}
-
-fn validate_buffer_shape<T: pyo3::buffer::Element>(
-    buf: &PyBuffer<T>,
-    label: &str,
-) -> PyResult<()> {
-    if !buf.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{label} buffer must be C-contiguous"
-        )));
-    }
-    let shape = buf.shape();
-    match shape.len() {
-        1 => {
-            if shape[0] % 3 != 0 {
-                return Err(PyValueError::new_err(format!(
-                    "1D {label} buffer length must be a multiple of 3, got {}",
-                    shape[0]
-                )));
-            }
-        }
-        2 => {
-            if shape[1] != 3 {
-                return Err(PyValueError::new_err(format!(
-                    "2D {label} buffer must have shape (N, 3), got ({}, {})",
-                    shape[0], shape[1]
-                )));
-            }
-        }
-        ndim => {
-            return Err(PyValueError::new_err(format!(
-                "{label} buffer must be 1D (3*N,) or 2D (N, 3), got {ndim}D"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Render a single triangle mesh `(vertices, triangles)` into orthographic PNG views.
@@ -580,8 +886,8 @@ fn validate_buffer_shape<T: pyo3::buffer::Element>(
 #[allow(clippy::too_many_arguments)]
 fn render(
     py: Python<'_>,
-    vertices: Vec<[f32; 3]>,
-    triangles: Vec<[u32; 3]>,
+    vertices: &Bound<'_, PyAny>,
+    triangles: &Bound<'_, PyAny>,
     views: Option<Vec<String>>,
     width: u32,
     height: u32,
@@ -594,15 +900,11 @@ fn render(
     base_color: Option<[u8; 3]>,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
-    let ssaa_level = match ssaa {
-        Some(v) => parse_ssaa_arg(v)?,
-        None => 2,
-    };
     let opts = build_options(
         width,
         height,
         padding,
-        ssaa_level,
+        parse_ssaa_opt(ssaa)?,
         false,
         backface_culling,
         show_grid,
@@ -610,9 +912,11 @@ fn render(
         background,
         base_color,
     )?;
+    let verts = extract_vertices_any(py, vertices)?;
+    let tris = extract_triangles_any(py, triangles)?;
     let rendered = py
         .allow_threads(|| {
-            let scene = Scene::from_owned_mesh(vertices, triangles, 0, None)?;
+            let scene = Scene::from_owned_mesh(verts, tris, 0, None)?;
             render_scene_views(&scene, &view_list, &opts)
         })
         .map_err(PyValueError::new_err)?;
@@ -625,7 +929,7 @@ fn render(
 #[allow(clippy::too_many_arguments)]
 fn render_parts(
     py: Python<'_>,
-    parts: Vec<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+    parts: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
     views: Option<Vec<String>>,
     width: u32,
     height: u32,
@@ -642,15 +946,11 @@ fn render_parts(
         return Err(PyValueError::new_err("parts cannot be empty"));
     }
     let view_list = resolve_views(views)?;
-    let ssaa_level = match ssaa {
-        Some(v) => parse_ssaa_arg(v)?,
-        None => 2,
-    };
     let opts = build_options(
         width,
         height,
         padding,
-        ssaa_level,
+        parse_ssaa_opt(ssaa)?,
         color_by_part,
         backface_culling,
         show_grid,
@@ -658,12 +958,15 @@ fn render_parts(
         background,
         base_color,
     )?;
+    let mut extracted = Vec::with_capacity(parts.len());
+    for (v_obj, t_obj) in parts {
+        let v = extract_vertices_any(py, &v_obj)?;
+        let t = extract_triangles_any(py, &t_obj)?;
+        extracted.push((v, t));
+    }
     let rendered = py
         .allow_threads(|| {
-            let mut scene = Scene::new();
-            for (idx, (verts, tris)) in parts.into_iter().enumerate() {
-                scene.push_indexed_part(&verts, &tris, idx as u32, None)?;
-            }
+            let scene = build_scene_from_parts(extracted, None)?;
             render_scene_views(&scene, &view_list, &opts)
         })
         .map_err(PyValueError::new_err)?;
@@ -676,7 +979,7 @@ fn render_parts(
 #[allow(clippy::too_many_arguments)]
 fn render_3mf(
     py: Python<'_>,
-    path: String,
+    path: PathBuf,
     views: Option<Vec<String>>,
     width: u32,
     height: u32,
@@ -690,16 +993,11 @@ fn render_3mf(
     base_color: Option<[u8; 3]>,
 ) -> PyResult<Py<PyDict>> {
     let view_list = resolve_views(views)?;
-    let file = File::open(&path)?;
-    let ssaa_level = match ssaa {
-        Some(v) => parse_ssaa_arg(v)?,
-        None => 2,
-    };
     let opts = build_options(
         width,
         height,
         padding,
-        ssaa_level,
+        parse_ssaa_opt(ssaa)?,
         color_by_part,
         backface_culling,
         show_grid,
@@ -707,12 +1005,11 @@ fn render_3mf(
         background,
         base_color,
     )?;
-    let rendered = py
-        .allow_threads(|| {
-            let scene = threemf::parse_3mf_reader(file)?;
-            render_scene_views(&scene, &view_list, &opts)
-        })
-        .map_err(PyValueError::new_err)?;
+    let rendered = py.allow_threads(move || {
+        let file = File::open(&path).map_err(PyErr::from)?;
+        let scene = threemf::parse_3mf_reader(file).map_err(PyValueError::new_err)?;
+        render_scene_views(&scene, &view_list, &opts).map_err(PyValueError::new_err)
+    })?;
     to_ordered_py_dict(py, rendered)
 }
 
@@ -722,7 +1019,7 @@ fn render_3mf(
 #[allow(clippy::too_many_arguments)]
 fn render_3mf_bytes(
     py: Python<'_>,
-    data: &[u8],
+    data: &Bound<'_, PyAny>,
     views: Option<Vec<String>>,
     width: u32,
     height: u32,
@@ -735,17 +1032,13 @@ fn render_3mf_bytes(
     background: Option<[u8; 3]>,
     base_color: Option<[u8; 3]>,
 ) -> PyResult<Py<PyDict>> {
-    let owned = data.to_vec();
+    let holder = BytesHolder::from_py(data)?;
     let view_list = resolve_views(views)?;
-    let ssaa_level = match ssaa {
-        Some(v) => parse_ssaa_arg(v)?,
-        None => 2,
-    };
     let opts = build_options(
         width,
         height,
         padding,
-        ssaa_level,
+        parse_ssaa_opt(ssaa)?,
         color_by_part,
         backface_culling,
         show_grid,
@@ -753,12 +1046,22 @@ fn render_3mf_bytes(
         background,
         base_color,
     )?;
-    let rendered = py
-        .allow_threads(|| {
-            let scene = threemf::parse_3mf_bytes(&owned)?;
-            render_scene_views(&scene, &view_list, &opts)
-        })
-        .map_err(PyValueError::new_err)?;
+    let rendered = match holder {
+        BytesHolder::PyImmutable(pb) => {
+            let slice: &[u8] = pb.as_bytes(py);
+            py.allow_threads(|| {
+                let scene = threemf::parse_3mf_bytes(slice)?;
+                render_scene_views(&scene, &view_list, &opts)
+            })
+            .map_err(PyValueError::new_err)?
+        }
+        BytesHolder::Owned(owned) => py
+            .allow_threads(|| {
+                let scene = threemf::parse_3mf_bytes(&owned)?;
+                render_scene_views(&scene, &view_list, &opts)
+            })
+            .map_err(PyValueError::new_err)?,
+    };
     to_ordered_py_dict(py, rendered)
 }
 

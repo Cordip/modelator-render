@@ -16,9 +16,6 @@ OUT_DIR = Path(__file__).resolve().parent.parent / "out_renders" / "01_blueprint
 
 
 def _ensure_low_poly_assets() -> list[Path]:
-    found = sorted(ASSETS_DIR.rglob("*.3mf"))
-    if found:
-        return found
     builders = {
         "coffee_mug": lambda: Scene.from_parts(models.make_coffee_mug()),
         "l_bracket": lambda: Scene.from_parts(models.make_l_bracket()),
@@ -26,13 +23,14 @@ def _ensure_low_poly_assets() -> list[Path]:
         "shovel_short": lambda: Scene.from_parts(models.make_shovel(160.0)),
         "spur_gear": lambda: Scene.from_parts(models.make_gear(coplanar_bore=False)),
     }
-    generated = []
+    paths: list[Path] = []
     for name, factory in builders.items():
         p = ASSETS_DIR / "low_poly" / name / f"{name}.3mf"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        factory().save_3mf(p, verify=True)
-        generated.append(p)
-    return generated
+        if not p.exists():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            factory().save_3mf(p, verify=True)
+        paths.append(p)
+    return paths
 
 
 def main() -> None:

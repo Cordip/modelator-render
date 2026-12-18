@@ -51,10 +51,18 @@ def benchmark():
     meta = json.loads(file.with_suffix(".meta.json").read_text())
     start = time.perf_counter()
     with file.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        offset = 12 * meta["vertices"]
+        expected_bytes = 12 * (int(meta["vertices"]) + int(meta["triangles"]))
+        if len(data) != expected_bytes:
+            raise ValueError(
+                f"Ultra binary size mismatch: expected {expected_bytes} bytes for "
+                f"{meta['vertices']} verts + {meta['triangles']} tris, got {len(data)}"
+            )
+        offset = 12 * int(meta["vertices"])
         s = mr.Scene.from_buffers(
             memoryview(data)[:offset].cast("f"), memoryview(data)[offset:].cast("I"), name="Siege dreadnought"
         )
+        if s.vertex_count != meta["vertices"] or s.triangle_count != meta["triangles"]:
+            raise ValueError("Loaded scene counts do not match Ultra metadata")
     load_ms = (time.perf_counter() - start) * 1000
     start = time.perf_counter()
     pixels = s.render_camera(hero, width=800, height=800, ssaa=2, base_color=(157, 174, 197))

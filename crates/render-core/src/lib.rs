@@ -89,4 +89,73 @@ mod tests {
         assert_eq!(reloaded.vertex_count(), scene.vertex_count());
         assert_eq!(reloaded.triangle_count(), scene.triangle_count());
     }
+
+    #[test]
+    fn push_transformed_part_is_atomic_on_error() {
+        let (verts, tris) = make_unit_cube();
+        let mut scene = Scene::from_owned_mesh(verts, tris, 0, Some("cube".into())).unwrap();
+        let orig_v = scene.vertex_count();
+        let orig_t = scene.triangle_count();
+        let orig_p = scene.part_count();
+        let orig_min = scene.aabb.min;
+        let orig_max = scene.aabb.max;
+
+        // Second triangle references out-of-range vertex index 99 -> must roll back both verts and tris.
+        let bad_v = vec![[20.0, 0.0, 0.0], [21.0, 0.0, 0.0], [20.0, 1.0, 0.0]];
+        let bad_t = vec![[0, 1, 2], [0, 1, 99]];
+        assert!(scene.push_indexed_part(&bad_v, &bad_t, 1, None).is_err());
+
+        assert_eq!(scene.vertex_count(), orig_v);
+        assert_eq!(scene.triangle_count(), orig_t);
+        assert_eq!(scene.part_count(), orig_p);
+        assert_eq!(scene.aabb.min, orig_min);
+        assert_eq!(scene.aabb.max, orig_max);
+        assert!(scene.validate_structure().is_ok());
+
+        // Subsequent valid part still appends cleanly.
+        let good_t = vec![[0, 1, 2]];
+        assert!(scene.push_indexed_part(&bad_v, &good_t, 1, Some("ok".into())).is_ok());
+        assert_eq!(scene.part_count(), 2);
+        assert_eq!(scene.triangle_count(), orig_t + 1);
+    }
+
+    #[test]
+    fn threemf_parse_limits_reject_oversized_xml_and_raw_unused_geometry() {
+        use crate::threemf::{parse_3mf_bytes_with_limits, ParseLimits};
+
+        let (verts, tris) = make_unit_cube();
+        let scene = Scene::from_owned_mesh(verts, tris, 0, Some("cube".into())).unwrap();
+        let bytes = export_3mf_bytes(&scene, true).unwrap();
+
+        // Tight XML decompressed byte limit rejects cleanly.
+        let tiny_xml = ParseLimits {
+            max_model_xml_bytes: 128,
+            ..ParseLimits::default()
+        };
+        assert!(parse_3mf_bytes_with_limits(&bytes, tiny_xml).is_err());
+
+        // Tight raw vertex budget rejects before accepting full mesh.
+        let tiny_verts = ParseLimits {
+            max_raw_vertices: 4,
+            ..ParseLimits::default()
+        };
+        assert!(parse_3mf_bytes_with_limits(&bytes, tiny_verts).is_err());
+
+        // Tight name budget rejects repeated name cloning.
+        let tiny_names = ParseLimits {
+            max_name_bytes_total: 2,
+            ..ParseLimits::default()
+        };
+        assert!(parse_3mf_bytes_with_limits(&bytes, tiny_names).is_err());
+
+        // Exact boundary passes.
+        let exact = ParseLimits {
+            max_raw_vertices: 8,
+            max_raw_triangles: 12,
+            max_total_vertices: 8,
+            max_total_triangles: 12,
+            ..ParseLimits::default()
+        };
+        assert!(parse_3mf_bytes_with_limits(&bytes, exact).is_ok());
+    }
 }

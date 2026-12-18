@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 from typing import Any, Sequence
 
 RGB = tuple[int, int, int]
 Vec3 = tuple[float, float, float]
+PathLikeStr = str | os.PathLike[str]
 
 
 class NativeCamera:
@@ -49,8 +51,8 @@ class NativeCamera:
 class NativeScene:
     @staticmethod
     def from_mesh(
-        vertices: Sequence[Sequence[float]],
-        triangles: Sequence[Sequence[int]],
+        vertices: Any,
+        triangles: Any,
         part_index: int = 0,
         name: str | None = None,
     ) -> NativeScene: ...
@@ -65,17 +67,19 @@ class NativeScene:
 
     @staticmethod
     def from_parts(
-        parts: Sequence[tuple[Sequence[Sequence[float]], Sequence[Sequence[int]]]],
+        parts: Sequence[tuple[Any, Any]],
         names: Sequence[str | None] | None = None,
     ) -> NativeScene: ...
 
     @staticmethod
-    def from_3mf(path: str) -> NativeScene: ...
+    def from_3mf(path: PathLikeStr) -> NativeScene: ...
 
     @staticmethod
-    def from_3mf_bytes(data: bytes) -> NativeScene: ...
+    def from_3mf_bytes(data: bytes | bytearray | memoryview) -> NativeScene: ...
 
     def to_3mf_bytes(self, verify: bool = True) -> bytes: ...
+
+    def save_3mf(self, path: PathLikeStr, verify: bool = True) -> None: ...
 
     @property
     def vertex_count(self) -> int: ...
@@ -114,7 +118,7 @@ class NativeScene:
         width: int = 512,
         height: int = 512,
         padding: float = 0.15,
-        ssaa: bool | int = True,
+        ssaa: bool | int | None = None,
         color_by_part: bool = False,
         backface_culling: bool = False,
         show_grid: bool = False,
@@ -129,7 +133,7 @@ class NativeScene:
         width: int = 512,
         height: int = 512,
         padding: float = 0.15,
-        ssaa: bool | int = True,
+        ssaa: bool | int | None = None,
         color_by_part: bool = False,
         backface_culling: bool = False,
         show_grid: bool = False,
@@ -144,7 +148,7 @@ class NativeScene:
         width: int = 512,
         height: int = 512,
         padding: float = 0.15,
-        ssaa: bool | int = True,
+        ssaa: bool | int | None = None,
         color_by_part: bool = False,
         backface_culling: bool = False,
         show_grid: bool = False,
@@ -159,7 +163,7 @@ class NativeScene:
         panel_width: int = 512,
         panel_height: int = 512,
         padding: float = 0.15,
-        ssaa: bool | int = True,
+        ssaa: bool | int | None = None,
         color_by_part: bool = True,
         show_labels: bool = True,
         show_grid: bool = True,
@@ -171,13 +175,13 @@ class NativeScene:
 
 
 def render(
-    vertices: Sequence[Sequence[float]],
-    triangles: Sequence[Sequence[int]],
+    vertices: Any,
+    triangles: Any,
     views: Sequence[str] | None = None,
     width: int = 512,
     height: int = 512,
     padding: float = 0.15,
-    ssaa: bool | int = True,
+    ssaa: bool | int | None = None,
     backface_culling: bool = False,
     show_grid: bool = False,
     cavity: bool = True,
@@ -187,12 +191,12 @@ def render(
 
 
 def render_parts(
-    parts: Sequence[tuple[Sequence[Sequence[float]], Sequence[Sequence[int]]]],
+    parts: Sequence[tuple[Any, Any]],
     views: Sequence[str] | None = None,
     width: int = 512,
     height: int = 512,
     padding: float = 0.15,
-    ssaa: bool | int = True,
+    ssaa: bool | int | None = None,
     color_by_part: bool = True,
     backface_culling: bool = False,
     show_grid: bool = False,
@@ -203,12 +207,12 @@ def render_parts(
 
 
 def render_3mf(
-    path: str,
+    path: PathLikeStr,
     views: Sequence[str] | None = None,
     width: int = 512,
     height: int = 512,
     padding: float = 0.15,
-    ssaa: bool | int = True,
+    ssaa: bool | int | None = None,
     color_by_part: bool = False,
     backface_culling: bool = False,
     show_grid: bool = False,
@@ -219,12 +223,12 @@ def render_3mf(
 
 
 def render_3mf_bytes(
-    data: bytes,
+    data: bytes | bytearray | memoryview,
     views: Sequence[str] | None = None,
     width: int = 512,
     height: int = 512,
     padding: float = 0.15,
-    ssaa: bool | int = True,
+    ssaa: bool | int | None = None,
     color_by_part: bool = False,
     backface_culling: bool = False,
     show_grid: bool = False,

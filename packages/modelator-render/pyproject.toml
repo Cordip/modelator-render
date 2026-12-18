@@ -34,6 +34,7 @@ cache-keys = [
     { file = "python/**/*.py" },
     { file = "python/**/*.pyi" },
     { file = "python/**/py.typed" },
+    { file = "../../Cargo.toml" },
     { file = "../../Cargo.lock" },
     { file = "../../crates/render-core/Cargo.toml" },
     { file = "../../crates/render-core/src/**/*.rs" },

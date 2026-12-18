@@ -3,7 +3,7 @@
 Shows:
 - ``render(mesh, views)`` -> ``dict[str, bytes]``
 - ``render_parts([(v, t), ...], color_by_part=True)``
-- ``render_3mf_bytes(raw_bytes)``
+- ``Scene.from_3mf_bytes(raw_bytes)`` and ``Scene.to_3mf_bytes(verify=True)``
 - Comparing two versions ("Укороти черенок на треть") in the EXACT SAME shared world scale!
 
 Run with:

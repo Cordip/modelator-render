@@ -10,9 +10,15 @@ Run with:
 from __future__ import annotations
 
 import array
-import resource
+import statistics
+import sys
 import time
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 
 import modelator_render as mr
 from modelator_render import Camera, Scene
@@ -20,8 +26,18 @@ from modelator_render import Camera, Scene
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
 
+def _process_peak_rss_mib() -> float | None:
+    if resource is None:
+        return None
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS (XNU) reports bytes; Linux reports KiB.
+    if sys.platform == "darwin":
+        return raw / (1024.0 * 1024.0)
+    return raw / 1024.0
+
+
 def main() -> None:
-    print("=== Sample .3mf Models (3 views 512x512, 2x2 SSAA, color_by_part=True) ===")
+    print("=== Sample .3mf Models (3 views 512x512, RGSS-4 ssaa=2, color_by_part=True) ===")
     cam_orbit = Camera.orbit(35.0, 25.0)
     for name in ("shovel", "l_bracket", "coffee_mug", "spur_gear"):
         path = ASSETS_DIR / "low_poly" / name / f"{name}.3mf"
@@ -46,20 +62,26 @@ def main() -> None:
         scene.render_blueprint(panel_width=512, panel_height=512, color_by_part=True, show_grid=True)
 
         n_runs = 25
-        t0 = time.perf_counter()
+        times_3 = []
         for _ in range(n_runs):
+            t0 = time.perf_counter()
             scene.render_views(["front", "right", "top"], width=512, height=512, color_by_part=True)
-        dt_3 = (time.perf_counter() - t0) * 1000 / n_runs
+            times_3.append((time.perf_counter() - t0) * 1000.0)
+        dt_3 = statistics.median(times_3)
 
-        t0 = time.perf_counter()
+        times_cam = []
         for _ in range(n_runs):
+            t0 = time.perf_counter()
             scene.render_camera(cam_orbit, width=512, height=512, color_by_part=True)
-        dt_cam = (time.perf_counter() - t0) * 1000 / n_runs
+            times_cam.append((time.perf_counter() - t0) * 1000.0)
+        dt_cam = statistics.median(times_cam)
 
-        t0 = time.perf_counter()
+        times_bp = []
         for _ in range(10):
+            t0 = time.perf_counter()
             scene.render_blueprint(panel_width=512, panel_height=512, color_by_part=True, show_grid=True)
-        dt_bp = (time.perf_counter() - t0) * 1000 / 10
+            times_bp.append((time.perf_counter() - t0) * 1000.0)
+        dt_bp = statistics.median(times_bp)
 
         print(
             f"  {name:16s} ({scene.triangle_count:4d} tris, {scene.memory_bytes / 1024:5.1f} KB) | "
@@ -94,16 +116,17 @@ def main() -> None:
         Scene.from_3mf_bytes(raw_3mf)
     dt_3mf_parse = (time.perf_counter() - t0) * 1000 / 5
 
-    rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    rss_mib = _process_peak_rss_mib()
     print(
         f"\n=== High-Poly Sphere ({sphere_scene.triangle_count} tris, "
-        f"scene_mem={sphere_scene.memory_bytes / 1024:.1f} KB, 3mf={len(raw_3mf) / 1024:.1f} KB) ==="
+        f"scene_mem={sphere_scene.memory_bytes / 1024:.1f} KiB, 3mf={len(raw_3mf) / 1024:.1f} KiB) ==="
     )
     print(f"  buffer load               : {dt_load:.2f} ms")
     print(f"  3MF parse                 : {dt_3mf_parse:.2f} ms")
     print(f"  3-views 512 (two-sided)   : {dt_sphere_2sided:.2f} ms")
     print(f"  3-views 512 (backface)    : {dt_sphere_culled:.2f} ms")
-    print(f"  Process peak RSS          : {rss_mb:.2f} MB")
+    if rss_mib is not None:
+        print(f"  Process peak RSS          : {rss_mib:.2f} MiB (shared process)")
 
 
 if __name__ == "__main__":

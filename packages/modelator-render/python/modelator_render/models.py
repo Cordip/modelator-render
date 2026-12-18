@@ -12,6 +12,11 @@ def _check_positive(val: float, name: str) -> None:
         raise ValueError(f"{name} must be finite and > 0, got {val}")
 
 
+def _check_finite(val: float, name: str) -> None:
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {val}")
+
+
 def make_box(
     xmin: float,
     xmax: float,
@@ -21,6 +26,15 @@ def make_box(
     zmax: float,
 ) -> MeshData:
     """Watertight axis-aligned rectangular box with outward-facing CCW triangles."""
+    for v, n in (
+        (xmin, "xmin"),
+        (xmax, "xmax"),
+        (ymin, "ymin"),
+        (ymax, "ymax"),
+        (zmin, "zmin"),
+        (zmax, "zmax"),
+    ):
+        _check_finite(v, n)
     if not (xmin < xmax and ymin < ymax and zmin < zmax):
         raise ValueError("Box bounds must satisfy xmin < xmax, ymin < ymax, zmin < zmax")
     verts = [
@@ -59,12 +73,26 @@ def make_cylinder(
     Optional ``z_rings`` inserts intermediate vertex rings (useful so joint buffer zones contain vertices).
     """
     _check_positive(radius, "radius")
+    _check_finite(zmin, "zmin")
+    _check_finite(zmax, "zmax")
+    _check_finite(cx, "cx")
+    _check_finite(cy, "cy")
     if zmin >= zmax:
         raise ValueError(f"zmin ({zmin}) must be < zmax ({zmax})")
     if segments < 3:
         raise ValueError(f"segments must be >= 3, got {segments}")
 
-    levels = [zmin] + sorted(z for z in z_rings if zmin < z < zmax) + [zmax]
+    for zr in z_rings:
+        _check_finite(zr, "z_rings entry")
+    raw_levels = [zmin] + sorted(z for z in z_rings if zmin < z < zmax) + [zmax]
+    # Deduplicate levels that collapse in f32 or repeat identical z values.
+    levels: list[float] = [raw_levels[0]]
+    for z in raw_levels[1:]:
+        tol = 1e-6 * max(1.0, abs(z), abs(levels[-1]))
+        if z - levels[-1] > tol:
+            levels.append(z)
+    if levels[-1] != zmax:
+        levels[-1] = zmax
     n_levels = len(levels)
 
     verts: list[list[float]] = [[cx, cy, zmin], [cx, cy, zmax]]
@@ -106,6 +134,10 @@ def make_hollow_cylinder(
     """Watertight annular ring / hollow cylinder aligned with the Z axis."""
     _check_positive(outer_radius, "outer_radius")
     _check_positive(inner_radius, "inner_radius")
+    _check_finite(zmin, "zmin")
+    _check_finite(zmax, "zmax")
+    _check_finite(cx, "cx")
+    _check_finite(cy, "cy")
     if inner_radius >= outer_radius:
         raise ValueError("inner_radius must be < outer_radius")
     if zmin >= zmax:
@@ -151,8 +183,14 @@ def make_convex_prism(
     """Extrude a convex 2D polygon along Z from ``zmin`` to ``zmax`` (auto-normalized CCW)."""
     if len(polygon_xy) < 3:
         raise ValueError("Polygon must have at least 3 vertices")
+    _check_finite(zmin, "zmin")
+    _check_finite(zmax, "zmax")
     if zmin >= zmax:
         raise ValueError("zmin must be < zmax")
+
+    for i, (x, y) in enumerate(polygon_xy):
+        _check_finite(x, f"polygon_xy[{i}].x")
+        _check_finite(y, f"polygon_xy[{i}].y")
 
     # Normalize polygon orientation to counter-clockwise (positive signed area).
     signed_area2 = 0.0
@@ -160,10 +198,21 @@ def make_convex_prism(
     for i in range(n):
         x0, y0 = polygon_xy[i]
         x1, y1 = polygon_xy[(i + 1) % n]
+        if math.hypot(x1 - x0, y1 - y0) <= 1e-12:
+            raise ValueError(f"Polygon has duplicate adjacent vertices at index {i}")
         signed_area2 += x0 * y1 - x1 * y0
     if abs(signed_area2) <= 1e-12:
         raise ValueError("Degenerate zero-area polygon")
     pts = list(polygon_xy) if signed_area2 > 0.0 else list(reversed(polygon_xy))
+
+    # Reject concave polygons whose centroid-fan triangulation would self-intersect.
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        x2, y2 = pts[(i + 2) % n]
+        cross = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)
+        if cross < -1e-9:
+            raise ValueError("make_convex_prism requires a convex 2D polygon")
 
     cx = sum(p[0] for p in pts) / n
     cy = sum(p[1] for p in pts) / n
@@ -190,8 +239,10 @@ def make_convex_prism(
 def make_shovel(handle_length: float = 240.0) -> list[MeshData]:
     """Watertight multi-part shovel matching the project specification (blade + collar + handle + grip).
 
-    All parts have consistent outward winding (compatible with ``backface_culling=True``)
-    and include vertices inside the joint buffer zone ``[-10, -10, 95]..[10, 10, 112]``.
+    All parts have consistent outward winding (compatible with ``backface_culling=True``).
+    The three mating parts (blade, collar with z-rings at 96/104 mm, and handle with z-ring at 104 mm)
+    include vertices inside the joint buffer zone ``[-12, -12, 95]..[12, 12, 112]``; the top T-grip
+    sits at the end of the handle (``handle_top``).
     """
     _check_positive(handle_length, "handle_length")
 
@@ -232,7 +283,7 @@ def make_shovel(handle_length: float = 240.0) -> list[MeshData]:
         blade_t.append([i, i + n_c, j + n_c])
         blade_t.append([i, j + n_c, j])
 
-    # Part 1: Socket collar connecting blade to handle (82..118 mm, with ring at Z=100 inside joint zone)
+    # Part 1: Socket collar connecting blade to handle (82..118 mm, with z-rings at 96 and 104 mm)
     collar = make_cylinder(radius=11.0, zmin=82.0, zmax=118.0, segments=20, z_rings=(96.0, 104.0))
 
     # Part 2: Cylindrical wooden handle (with ring at Z=104 inside joint zone)
@@ -330,10 +381,11 @@ def make_coffee_mug(segments: int = 36) -> list[MeshData]:
             b = i * tube_steps + jn
             c = (i + 1) * tube_steps + j
             d = (i + 1) * tube_steps + jn
-            h_tris.append([a, d, b])
-            h_tris.append([a, c, d])
+            # Outward-facing CCW winding (verified positive signed volume).
+            h_tris.append([a, b, d])
+            h_tris.append([a, d, c])
 
-    # Close both tube ends with center-cap fans (watertight!)
+    # Close both tube ends with outward-facing center-cap fans (watertight!)
     start_center = len(h_verts)
     h_verts.append(centers[0])
     end_center = len(h_verts)
@@ -341,8 +393,8 @@ def make_coffee_mug(segments: int = 36) -> list[MeshData]:
     last_ring = arc_steps * tube_steps
     for j in range(tube_steps):
         jn = (j + 1) % tube_steps
-        h_tris.append([start_center, j, jn])
-        h_tris.append([end_center, last_ring + jn, last_ring + j])
+        h_tris.append([start_center, jn, j])
+        h_tris.append([end_center, last_ring + j, last_ring + jn])
 
     return [(verts, tris), (h_verts, h_tris)]
 
@@ -364,13 +416,27 @@ def make_gear(
     """
     if teeth < 4:
         raise ValueError(f"teeth must be >= 4, got {teeth}")
+    for v, n in (
+        (bore_radius, "bore_radius"),
+        (root_radius, "root_radius"),
+        (outer_radius, "outer_radius"),
+    ):
+        _check_finite(v, n)
     if not (0.0 < bore_radius < root_radius < outer_radius):
         raise ValueError("Gear radii must satisfy 0 < bore_radius < root_radius < outer_radius")
     _check_positive(thickness, "thickness")
 
     hub_outer = min(bore_radius + 7.0, root_radius - 2.0)
+    if hub_outer <= bore_radius:
+        raise ValueError(
+            f"root_radius ({root_radius}) must exceed bore_radius ({bore_radius}) by more than 2.0 mm"
+        )
     # Press-fit seat: gear body inner wall sits 0.5 mm inside hub_outer (solid overlap, zero coplanar walls).
     gear_inner = bore_radius if coplanar_bore else (hub_outer - 0.5)
+    if not coplanar_bore and gear_inner <= bore_radius:
+        raise ValueError(
+            f"root_radius ({root_radius}) must exceed bore_radius ({bore_radius}) by more than 2.5 mm for press-fit hub"
+        )
 
     pts_per_tooth = 4
     total_pts = teeth * pts_per_tooth

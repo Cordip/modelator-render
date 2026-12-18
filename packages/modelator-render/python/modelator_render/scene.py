@@ -32,10 +32,13 @@ def _validate_native_buffer(obj: Any, expected_type: str, label: str) -> bool:
 
     if isinstance(obj, memoryview):
         fmt = obj.format
-        if fmt.startswith(_WRONG_ENDIAN_PREFIX):
-            raise ValueError(
-                f"Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
-            )
+        if fmt.startswith(_WRONG_ENDIAN_PREFIX) or fmt.startswith("!"):
+            if fmt.startswith("!") and sys.byteorder == "big":
+                pass
+            else:
+                raise ValueError(
+                    f"Non-native byte order '{fmt}' is not supported for {label}; use native endianness"
+                )
         norm_fmt = fmt.lstrip("@=<>!")
         if norm_fmt != expected_type:
             return False
@@ -110,14 +113,23 @@ def _atomic_write_bytes(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
+    f = None
     try:
-        with os.fdopen(fd, "wb") as f:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     return path
 
@@ -210,24 +222,30 @@ class Scene:
     @classmethod
     def from_3mf(cls, path: str | Path) -> Scene:
         """Stream-parse a ``.3mf`` file from disk directly into compact Rust memory."""
-        return cls(NativeScene.from_3mf(str(path)))
+        return cls(NativeScene.from_3mf(path))
 
     @classmethod
     def from_3mf_bytes(cls, data: bytes | bytearray | memoryview) -> Scene:
         """Stream-parse a ``.3mf`` ZIP archive directly from in-memory bytes."""
-        return cls(NativeScene.from_3mf_bytes(bytes(data)))
+        payload = data if isinstance(data, bytes) else bytes(data)
+        return cls(NativeScene.from_3mf_bytes(payload))
 
     def to_3mf_bytes(self, *, verify: bool = True) -> bytes:
         """Export this scene as a valid ``.3mf`` archive (millimeters, Z-up).
 
-        When ``verify=True`` (default), re-opens the exported archive and checks that
-        triangle count and bounding box match (raises ``ValueError('EXPORT_FAILED: ...')`` on mismatch).
+        Closed oriented manifold parts are written with ``type="model"``; open meshes are
+        written with ``type="surface"``. When ``verify=True`` (default), re-opens the exported
+        archive and checks that triangle count and bounding box match (raises
+        ``ValueError('EXPORT_FAILED: ...')`` on mismatch).
         """
         return self._native.to_3mf_bytes(verify=verify)
 
     def save_3mf(self, path: str | Path, *, verify: bool = True) -> Path:
-        """Atomically save this scene as a ``.3mf`` file on disk (preserves previous file on failure)."""
-        return _atomic_write_bytes(Path(path), self.to_3mf_bytes(verify=verify))
+        """Stream-export and atomically save this scene as a ``.3mf`` file on disk
+        without materializing the full compressed ZIP archive in RAM."""
+        p = Path(path)
+        self._native.save_3mf(p, verify=verify)
+        return p
 
     @property
     def vertex_count(self) -> int:
@@ -272,7 +290,9 @@ class Scene:
     ) -> dict[str, Any]:
         """Detect near-coplanar overlapping triangles (potential Z-fighting) across parts.
 
-        Returns a dict with ``has_z_fighting``, ``conflict_pairs``, ``part_pairs``, and ``bounds``.
+        Returns a dict with ``has_z_fighting``, ``conflict_pairs``, ``part_pairs`` (0-based
+        positions in ``Scene.parts``), and ``bounds`` (world-mm AABB covering all vertices of
+        conflicting triangle pairs, or ``None``).
         """
         return self._native.detect_z_fighting(
             plane_tol=float(plane_tol),
@@ -298,7 +318,7 @@ class Scene:
         """Render orthographic views (default: ``front``, ``right``, ``top``) in one shared scale.
 
         Axis-aligned views share an exact common scale; ``iso``/``iso_back`` auto-fit all 8 AABB corners.
-        Set ``show_grid=True`` to draw a pale millimeter coordinate grid + edge rulers behind the model.
+        Set ``show_grid=True`` to draw pale millimeter grid lines behind the model plus border rulers/tags.
         """
         view_list = _validate_views_arg(views)
         return self._native.render_views(

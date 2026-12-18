@@ -20,8 +20,9 @@ pub struct Scene {
     pub aabb: Aabb,
 }
 
+/// Validate a triangle whose vertices have already been verified finite.
 #[inline]
-fn validate_triangle(
+fn validate_triangle_finite_verts(
     vertices: &[[f32; 3]],
     tri: [u32; 3],
     tri_idx: usize,
@@ -42,15 +43,9 @@ fn validate_triangle(
     let p0 = vertices[i0 as usize];
     let p1 = vertices[i1 as usize];
     let p2 = vertices[i2 as usize];
-    let v0 = Vec3::from_array(p0);
-    let v1 = Vec3::from_array(p1);
-    let v2 = Vec3::from_array(p2);
-    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
-        return Err(format!(
-            "Triangle {tri_idx} references non-finite vertex coordinates"
-        ));
-    }
-    // Check non-zero area in f64 to avoid false rejects on small features and catch collinear faces.
+
+    // Fast f64 area check; only fall back to scale-normalized cross product on extreme micro/macro
+    // scales where raw `area2_sq` underflows to 0 or overflows to infinity.
     let e1x = p1[0] as f64 - p0[0] as f64;
     let e1y = p1[1] as f64 - p0[1] as f64;
     let e1z = p1[2] as f64 - p0[2] as f64;
@@ -62,14 +57,67 @@ fn validate_triangle(
     let cz = e1x * e2y - e1y * e2x;
     let area2_sq = cx * cx + cy * cy + cz * cz;
     if !area2_sq.is_finite() || area2_sq == 0.0 {
-        return Err(format!(
-            "Triangle {tri_idx} has zero area (collinear vertices [{i0}, {i1}, {i2}])"
-        ));
+        let max_e = e1x
+            .abs()
+            .max(e1y.abs())
+            .max(e1z.abs())
+            .max(e2x.abs())
+            .max(e2y.abs())
+            .max(e2z.abs());
+        if !max_e.is_finite() || max_e == 0.0 {
+            return Err(format!(
+                "Triangle {tri_idx} has zero area (collinear vertices [{i0}, {i1}, {i2}])"
+            ));
+        }
+        let inv = 1.0 / max_e;
+        let s1x = e1x * inv;
+        let s1y = e1y * inv;
+        let s1z = e1z * inv;
+        let s2x = e2x * inv;
+        let s2y = e2y * inv;
+        let s2z = e2z * inv;
+        let scx = s1y * s2z - s1z * s2y;
+        let scy = s1z * s2x - s1x * s2z;
+        let scz = s1x * s2y - s1y * s2x;
+        let s_area2_sq = scx * scx + scy * scy + scz * scz;
+        if !s_area2_sq.is_finite() || s_area2_sq == 0.0 {
+            return Err(format!(
+                "Triangle {tri_idx} has zero area (collinear vertices [{i0}, {i1}, {i2}])"
+            ));
+        }
     }
-    aabb.expand(v0);
-    aabb.expand(v1);
-    aabb.expand(v2);
+    aabb.expand(Vec3::from_array(p0));
+    aabb.expand(Vec3::from_array(p1));
+    aabb.expand(Vec3::from_array(p2));
     Ok(())
+}
+
+/// Compute scale-invariant unit normal in `f64` for a triangle; returns `None` if degenerate.
+#[inline]
+fn triangle_unit_normal_f64(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> Option<[f64; 3]> {
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+    let max_e = e1[0]
+        .abs()
+        .max(e1[1].abs())
+        .max(e1[2].abs())
+        .max(e2[0].abs())
+        .max(e2[1].abs())
+        .max(e2[2].abs());
+    if !max_e.is_finite() || max_e == 0.0 {
+        return None;
+    }
+    let inv = 1.0 / max_e;
+    let s1 = [e1[0] * inv, e1[1] * inv, e1[2] * inv];
+    let s2 = [e2[0] * inv, e2[1] * inv, e2[2] * inv];
+    let nx = s1[1] * s2[2] - s1[2] * s2[1];
+    let ny = s1[2] * s2[0] - s1[0] * s2[2];
+    let nz = s1[0] * s2[1] - s1[1] * s2[0];
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !nlen.is_finite() || nlen <= 1e-15 {
+        return None;
+    }
+    Some([nx / nlen, ny / nlen, nz / nlen])
 }
 
 impl Scene {
@@ -90,8 +138,7 @@ impl Scene {
         let _ = u32::try_from(vertices.len())
             .map_err(|_| "Vertex count exceeds u32::MAX".to_string())?;
 
-        // Validate all vertices are finite even if unreferenced? Keep strict per-vertex check on all
-        // vertices so NaN poison never hides in the buffer.
+        // Validate all vertices are finite once upfront so per-triangle validation doesn't repeat it.
         for (vi, &v) in vertices.iter().enumerate() {
             if !Vec3::from_array(v).is_finite() {
                 return Err(format!("Vertex {vi} has non-finite coordinates"));
@@ -100,7 +147,7 @@ impl Scene {
 
         let mut aabb = Aabb::empty();
         for (ti, &tri) in indices.iter().enumerate() {
-            validate_triangle(&vertices, tri, ti, &mut aabb)?;
+            validate_triangle_finite_verts(&vertices, tri, ti, &mut aabb)?;
         }
 
         let vert_end = vertices.len();
@@ -162,6 +209,8 @@ impl Scene {
         self.push_transformed_part(vertices, indices, &Affine3MF::identity(), part_index, name)
     }
 
+    /// Atomically append a transformed part to the scene. On any error, `self.vertices`,
+    /// `self.indices`, `self.parts`, and `self.aabb` are restored to their exact prior state.
     pub fn push_transformed_part(
         &mut self,
         vertices: &[[f32; 3]],
@@ -172,6 +221,9 @@ impl Scene {
     ) -> Result<(), String> {
         if vertices.is_empty() || indices.is_empty() {
             return Err("Part contains no triangles".to_string());
+        }
+        if !transform.is_finite() {
+            return Err("Part transform contains non-finite values".to_string());
         }
         let vert_start = self.vertices.len();
         let new_vert_end = vert_start
@@ -186,54 +238,94 @@ impl Scene {
         let is_id = transform.is_identity();
         let flip_winding = !is_id && transform.is_reflection();
 
-        self.vertices.reserve(vertices.len());
-        if is_id {
-            for (vi, &v) in vertices.iter().enumerate() {
-                if !Vec3::from_array(v).is_finite() {
-                    return Err(format!("Vertex {vi} has non-finite coordinates"));
+        let res = (|| -> Result<Aabb, String> {
+            self.vertices.reserve(vertices.len());
+            if is_id {
+                for (vi, &v) in vertices.iter().enumerate() {
+                    if !Vec3::from_array(v).is_finite() {
+                        return Err(format!("Vertex {vi} has non-finite coordinates"));
+                    }
+                    self.vertices.push(v);
                 }
-                self.vertices.push(v);
-            }
-        } else {
-            for (vi, &v) in vertices.iter().enumerate() {
-                let p = Vec3::from_array(v);
-                if !p.is_finite() {
-                    return Err(format!("Vertex {vi} has non-finite coordinates"));
-                }
-                let tp = transform.transform_point(p);
-                if !tp.is_finite() {
-                    return Err(format!("Transformed vertex {vi} is non-finite"));
-                }
-                self.vertices.push(tp.to_array());
-            }
-        }
-
-        let local_verts = &self.vertices[vert_start..new_vert_end];
-        let mut local_aabb = Aabb::empty();
-        self.indices.reserve(indices.len());
-        for (ti, &[i0, i1, i2]) in indices.iter().enumerate() {
-            let tri_local = if flip_winding {
-                [i0, i2, i1]
             } else {
-                [i0, i1, i2]
-            };
-            validate_triangle(local_verts, tri_local, ti, &mut local_aabb)?;
-            self.indices
-                .push([v_base + tri_local[0], v_base + tri_local[1], v_base + tri_local[2]]);
+                for (vi, &v) in vertices.iter().enumerate() {
+                    let p = Vec3::from_array(v);
+                    if !p.is_finite() {
+                        return Err(format!("Vertex {vi} has non-finite coordinates"));
+                    }
+                    let tp = transform.transform_point(p);
+                    if !tp.is_finite() {
+                        return Err(format!("Transformed vertex {vi} is non-finite"));
+                    }
+                    self.vertices.push(tp.to_array());
+                }
+            }
+
+            let local_verts = &self.vertices[vert_start..new_vert_end];
+            let mut local_aabb = Aabb::empty();
+            self.indices.reserve(indices.len());
+            for (ti, &[i0, i1, i2]) in indices.iter().enumerate() {
+                let tri_local = if flip_winding {
+                    [i0, i2, i1]
+                } else {
+                    [i0, i1, i2]
+                };
+                validate_triangle_finite_verts(local_verts, tri_local, ti, &mut local_aabb)?;
+                self.indices.push([
+                    v_base + tri_local[0],
+                    v_base + tri_local[1],
+                    v_base + tri_local[2],
+                ]);
+            }
+            Ok(local_aabb)
+        })();
+
+        match res {
+            Ok(local_aabb) => {
+                self.aabb.expand(local_aabb.min);
+                self.aabb.expand(local_aabb.max);
+                let tri_end = self.indices.len();
+                self.parts.push(PartSpan {
+                    tri_start,
+                    tri_end,
+                    vert_start,
+                    vert_end: new_vert_end,
+                    part_index,
+                    name,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                // Strong exception guarantee: roll back partial writes.
+                self.vertices.truncate(vert_start);
+                self.indices.truncate(tri_start);
+                Err(err)
+            }
         }
+    }
 
-        self.aabb.expand(local_aabb.min);
-        self.aabb.expand(local_aabb.max);
-
-        let tri_end = self.indices.len();
-        self.parts.push(PartSpan {
-            tri_start,
-            tri_end,
-            vert_start,
-            vert_end: new_vert_end,
-            part_index,
-            name,
-        });
+    /// Cheap structural sanity check for Rust callers who might mutate public `Scene` fields.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.indices.is_empty() || self.vertices.is_empty() || self.parts.is_empty() {
+            return Err("Scene is empty".to_string());
+        }
+        if !self.aabb.is_valid() {
+            return Err("Scene has invalid bounding box".to_string());
+        }
+        let mut covered_tris = 0usize;
+        for (idx, p) in self.parts.iter().enumerate() {
+            if p.tri_start > p.tri_end
+                || p.tri_end > self.indices.len()
+                || p.vert_start > p.vert_end
+                || p.vert_end > self.vertices.len()
+            {
+                return Err(format!("Scene part {idx} has out-of-range span"));
+            }
+            covered_tris = covered_tris.saturating_add(p.tri_end - p.tri_start);
+        }
+        if covered_tris != self.indices.len() {
+            return Err("Scene part spans do not cover all triangles".to_string());
+        }
         Ok(())
     }
 
@@ -273,7 +365,7 @@ impl Scene {
 
     /// Detect potential Z-fighting: near-coplanar overlapping triangles from different parts
     /// (or optionally within the same part) whose face normals are within `angle_deg` and
-    /// whose planes are within `plane_tol` millimeters.
+    /// whose planes are symmetrically within `plane_tol` millimeters.
     pub fn detect_z_fighting(
         &self,
         plane_tol: f32,
@@ -289,39 +381,103 @@ impl Scene {
             ));
         }
 
+        // Fast path: single-part or empty scene cannot have inter-part Z-fighting.
+        if self.parts.is_empty() || (!include_same_part && self.parts.len() < 2) {
+            return Ok(ZFightReport {
+                conflict_pairs: 0,
+                part_pairs: Vec::new(),
+                bounds: None,
+            });
+        }
+
+        // Part-level AABB pre-filtering when only checking inter-part pairs.
+        let mut active_parts = vec![true; self.parts.len()];
+        let mut part_aabbs: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(self.parts.len());
+        if !include_same_part {
+            for span in &self.parts {
+                let mut pmin = [f32::INFINITY; 3];
+                let mut pmax = [f32::NEG_INFINITY; 3];
+                let end = span.tri_end.min(self.indices.len());
+                for tri_idx in span.tri_start.min(end)..end {
+                    let [i0, i1, i2] = self.indices[tri_idx];
+                    for vi in [i0 as usize, i1 as usize, i2 as usize] {
+                        if let Some(&p) = self.vertices.get(vi) {
+                            for k in 0..3 {
+                                pmin[k] = pmin[k].min(p[k]);
+                                pmax[k] = pmax[k].max(p[k]);
+                            }
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    pmin[k] -= plane_tol;
+                    pmax[k] += plane_tol;
+                }
+                part_aabbs.push((pmin, pmax));
+            }
+            for i in 0..self.parts.len() {
+                let (min_a, max_a) = part_aabbs[i];
+                let mut overlaps_any = false;
+                for j in 0..self.parts.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let (min_b, max_b) = part_aabbs[j];
+                    if !(max_a[0] < min_b[0]
+                        || max_b[0] < min_a[0]
+                        || max_a[1] < min_b[1]
+                        || max_b[1] < min_a[1]
+                        || max_a[2] < min_b[2]
+                        || max_b[2] < min_a[2])
+                    {
+                        overlaps_any = true;
+                        break;
+                    }
+                }
+                active_parts[i] = overlaps_any;
+            }
+            if !active_parts.iter().any(|&a| a) {
+                return Ok(ZFightReport {
+                    conflict_pairs: 0,
+                    part_pairs: Vec::new(),
+                    bounds: None,
+                });
+            }
+        }
+
         let cos_thresh = (angle_deg as f64).to_radians().cos();
         let tol = plane_tol as f64;
 
-        // Precompute per-triangle geometry summary (bbox, unit normal, centroid, part_index).
+        // Compact 44-byte per-triangle summary; exact f64 vertices fetched on demand for candidates.
         struct TriInfo {
             min: [f32; 3],
             max: [f32; 3],
-            v0: [f64; 3],
-            v1: [f64; 3],
-            v2: [f64; 3],
-            normal: [f64; 3],
-            part_pos: usize,
+            normal: [f32; 3],
+            tri_idx: u32,
+            part_pos: u32,
         }
 
-        let mut infos = Vec::with_capacity(self.indices.len());
+        let mut infos = Vec::new();
         for (part_pos, span) in self.parts.iter().enumerate() {
-            for tri_idx in span.tri_start..span.tri_end {
+            if !active_parts[part_pos] {
+                continue;
+            }
+            let end = span.tri_end.min(self.indices.len());
+            for tri_idx in span.tri_start.min(end)..end {
                 let [i0, i1, i2] = self.indices[tri_idx];
-                let p0 = self.vertices[i0 as usize];
-                let p1 = self.vertices[i1 as usize];
-                let p2 = self.vertices[i2 as usize];
+                let (Some(&p0), Some(&p1), Some(&p2)) = (
+                    self.vertices.get(i0 as usize),
+                    self.vertices.get(i1 as usize),
+                    self.vertices.get(i2 as usize),
+                ) else {
+                    continue;
+                };
                 let v0 = [p0[0] as f64, p0[1] as f64, p0[2] as f64];
                 let v1 = [p1[0] as f64, p1[1] as f64, p1[2] as f64];
                 let v2 = [p2[0] as f64, p2[1] as f64, p2[2] as f64];
-                let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-                let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-                let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
-                if nlen <= 1e-18 {
+                let Some(n) = triangle_unit_normal_f64(v0, v1, v2) else {
                     continue;
-                }
+                };
                 let min = [
                     p0[0].min(p1[0]).min(p2[0]) - plane_tol,
                     p0[1].min(p1[1]).min(p2[1]) - plane_tol,
@@ -335,97 +491,167 @@ impl Scene {
                 infos.push(TriInfo {
                     min,
                     max,
-                    v0,
-                    v1,
-                    v2,
-                    normal: [nx / nlen, ny / nlen, nz / nlen],
-                    part_pos,
+                    normal: [n[0] as f32, n[1] as f32, n[2] as f32],
+                    tri_idx: tri_idx as u32,
+                    part_pos: part_pos as u32,
                 });
             }
         }
 
-        // Sweep-and-prune along X axis so large meshes stay fast without O(N^2) blow-up.
-        let mut order: Vec<usize> = (0..infos.len()).collect();
-        order.sort_unstable_by(|&a, &b| infos[a].min[0].total_cmp(&infos[b].min[0]));
+        if infos.len() < 2 {
+            return Ok(ZFightReport {
+                conflict_pairs: 0,
+                part_pairs: Vec::new(),
+                bounds: None,
+            });
+        }
+
+        // Sweep-and-prune along the axis with widest spread to minimize false interval overlaps.
+        let ext = self.aabb.extents_f64();
+        let sweep_axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0usize
+        } else if ext[1] >= ext[2] {
+            1usize
+        } else {
+            2usize
+        };
+        let other1 = (sweep_axis + 1) % 3;
+        let other2 = (sweep_axis + 2) % 3;
+
+        let mut order: Vec<u32> = (0..infos.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            infos[a as usize].min[sweep_axis].total_cmp(&infos[b as usize].min[sweep_axis])
+        });
 
         let mut conflict_pairs: usize = 0;
         let mut conflict_aabb = Aabb::empty();
         let mut part_pairs: std::collections::BTreeSet<(usize, usize)> =
             std::collections::BTreeSet::new();
 
+        let fetch_tri_f64 = |tri_idx: u32| -> [[f64; 3]; 3] {
+            let [i0, i1, i2] = self.indices[tri_idx as usize];
+            let p0 = self.vertices[i0 as usize];
+            let p1 = self.vertices[i1 as usize];
+            let p2 = self.vertices[i2 as usize];
+            [
+                [p0[0] as f64, p0[1] as f64, p0[2] as f64],
+                [p1[0] as f64, p1[1] as f64, p1[2] as f64],
+                [p2[0] as f64, p2[1] as f64, p2[2] as f64],
+            ]
+        };
+
+        // Slight f32 pre-filter slack before exact f64 dot check.
+        let cos_prefilter = (cos_thresh - 1e-5).max(-1.0) as f32;
+
         for idx_a in 0..order.len() {
-            let a = &infos[order[idx_a]];
+            let a = &infos[order[idx_a] as usize];
+            let a_max_s = a.max[sweep_axis];
             for &ob in &order[idx_a + 1..] {
-                let b = &infos[ob];
-                if b.min[0] > a.max[0] {
+                let b = &infos[ob as usize];
+                if b.min[sweep_axis] > a_max_s {
                     break;
                 }
                 if !include_same_part && a.part_pos == b.part_pos {
                     continue;
                 }
-                // Y and Z AABB overlap test (with plane_tol margin already included).
-                if a.max[1] < b.min[1]
-                    || b.max[1] < a.min[1]
-                    || a.max[2] < b.min[2]
-                    || b.max[2] < a.min[2]
+                if a.max[other1] < b.min[other1]
+                    || b.max[other1] < a.min[other1]
+                    || a.max[other2] < b.min[other2]
+                    || b.max[other2] < a.min[other2]
                 {
                     continue;
                 }
-                // Check near-parallel face normals.
-                let dot_n = (a.normal[0] * b.normal[0]
+                let dot_pre = (a.normal[0] * b.normal[0]
                     + a.normal[1] * b.normal[1]
                     + a.normal[2] * b.normal[2])
                     .abs();
-                if dot_n < cos_thresh {
+                if dot_pre < cos_prefilter {
                     continue;
                 }
-                // Check that both triangles actually lie within `tol` of each other's planes.
+
+                // Exact f64 geometry fetch for candidate pairs.
+                let ta = fetch_tri_f64(a.tri_idx);
+                let tb = fetch_tri_f64(b.tri_idx);
+                let (Some(na), Some(nb)) = (
+                    triangle_unit_normal_f64(ta[0], ta[1], ta[2]),
+                    triangle_unit_normal_f64(tb[0], tb[1], tb[2]),
+                ) else {
+                    continue;
+                };
+                let signed_dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2];
+                if signed_dot.abs() < cos_thresh {
+                    continue;
+                }
+
+                // Symmetric plane-distance check (A vs B's plane AND B vs A's plane) so scene
+                // rotation or triangle ordering can never flip the result.
                 let dist_to_plane = |pt: [f64; 3], orig: [f64; 3], n: [f64; 3]| -> f64 {
                     ((pt[0] - orig[0]) * n[0]
                         + (pt[1] - orig[1]) * n[1]
                         + (pt[2] - orig[2]) * n[2])
                         .abs()
                 };
-                let d_b_min = dist_to_plane(b.v0, a.v0, a.normal)
-                    .min(dist_to_plane(b.v1, a.v0, a.normal))
-                    .min(dist_to_plane(b.v2, a.v0, a.normal));
-                let d_b_max = dist_to_plane(b.v0, a.v0, a.normal)
-                    .max(dist_to_plane(b.v1, a.v0, a.normal))
-                    .max(dist_to_plane(b.v2, a.v0, a.normal));
-                // Require at least two vertices (or centroid) close to the other plane so merely touching at a corner doesn't trigger.
+                let db0 = dist_to_plane(tb[0], ta[0], na);
+                let db1 = dist_to_plane(tb[1], ta[0], na);
+                let db2 = dist_to_plane(tb[2], ta[0], na);
+                let d_b_min = db0.min(db1).min(db2);
+                let d_b_max = db0.max(db1).max(db2);
+
+                let da0 = dist_to_plane(ta[0], tb[0], nb);
+                let da1 = dist_to_plane(ta[1], tb[0], nb);
+                let da2 = dist_to_plane(ta[2], tb[0], nb);
+                let d_a_min = da0.min(da1).min(da2);
+                let d_a_max = da0.max(da1).max(da2);
+
                 let b_cent = [
-                    (b.v0[0] + b.v1[0] + b.v2[0]) / 3.0,
-                    (b.v0[1] + b.v1[1] + b.v2[1]) / 3.0,
-                    (b.v0[2] + b.v1[2] + b.v2[2]) / 3.0,
+                    (tb[0][0] + tb[1][0] + tb[2][0]) / 3.0,
+                    (tb[0][1] + tb[1][1] + tb[2][1]) / 3.0,
+                    (tb[0][2] + tb[1][2] + tb[2][2]) / 3.0,
                 ];
                 let a_cent = [
-                    (a.v0[0] + a.v1[0] + a.v2[0]) / 3.0,
-                    (a.v0[1] + a.v1[1] + a.v2[1]) / 3.0,
-                    (a.v0[2] + a.v1[2] + a.v2[2]) / 3.0,
+                    (ta[0][0] + ta[1][0] + ta[2][0]) / 3.0,
+                    (ta[0][1] + ta[1][1] + ta[2][1]) / 3.0,
+                    (ta[0][2] + ta[1][2] + ta[2][2]) / 3.0,
                 ];
-                let dc_b = dist_to_plane(b_cent, a.v0, a.normal);
-                let dc_a = dist_to_plane(a_cent, b.v0, b.normal);
-                if d_b_min > tol || dc_b > tol || dc_a > tol || d_b_max > tol * 4.0 {
+                let dc_b = dist_to_plane(b_cent, ta[0], na);
+                let dc_a = dist_to_plane(a_cent, tb[0], nb);
+
+                if d_b_min > tol
+                    || d_a_min > tol
+                    || dc_b > tol
+                    || dc_a > tol
+                    || d_b_max > tol * 4.0
+                    || d_a_max > tol * 4.0
+                {
                     continue;
                 }
 
-                // 2D overlap check on the dominant projection plane (separating axis test on triangles).
-                if !triangles_overlap_2d(
-                    [a.v0, a.v1, a.v2],
-                    [b.v0, b.v1, b.v2],
-                    a.normal,
-                ) {
+                // Build symmetric average plane normal for rotation-invariant 2D SAT projection.
+                let sign = if signed_dot >= 0.0 { 1.0 } else { -1.0 };
+                let avg = [
+                    na[0] + sign * nb[0],
+                    na[1] + sign * nb[1],
+                    na[2] + sign * nb[2],
+                ];
+                let avg_len = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
+                let n_proj = if avg_len > 1e-12 {
+                    [avg[0] / avg_len, avg[1] / avg_len, avg[2] / avg_len]
+                } else {
+                    na
+                };
+
+                if !triangles_overlap_2d_in_plane(ta, tb, n_proj) {
                     continue;
                 }
 
                 conflict_pairs += 1;
                 let (pa, pb) = if a.part_pos <= b.part_pos {
-                    (a.part_pos, b.part_pos)
+                    (a.part_pos as usize, b.part_pos as usize)
                 } else {
-                    (b.part_pos, a.part_pos)
+                    (b.part_pos as usize, a.part_pos as usize)
                 };
                 part_pairs.insert((pa, pb));
-                for pt in [a.v0, a.v1, a.v2, b.v0, b.v1, b.v2] {
+                for pt in [ta[0], ta[1], ta[2], tb[0], tb[1], tb[2]] {
                     conflict_aabb.expand(Vec3::new(pt[0] as f32, pt[1] as f32, pt[2] as f32));
                 }
             }
@@ -452,24 +678,58 @@ pub struct ZFightReport {
     pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
-/// Strict positive-area 2D triangle overlap test (Separating Axis Theorem) projected along
-/// the dominant normal axis so shared-edge neighbors do NOT false-positive.
-fn triangles_overlap_2d(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [f64; 3]) -> bool {
-    let ax = normal[0].abs();
-    let ay = normal[1].abs();
-    let az = normal[2].abs();
-    let (u, v) = if ax >= ay && ax >= az {
-        (1usize, 2usize)
-    } else if ay >= ax && ay >= az {
-        (0usize, 2usize)
+/// Strict positive-area 2D triangle overlap test (Separating Axis Theorem) projected onto an
+/// orthonormal basis perpendicular to the symmetric average normal, with scale-adaptive tolerance
+/// so both micro-meshes and rotated scenes behave identically without false positives on shared edges.
+fn triangles_overlap_2d_in_plane(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [f64; 3]) -> bool {
+    // Construct an orthonormal basis (u, v) perpendicular to `normal`.
+    let helper = if normal[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
     } else {
-        (0usize, 1usize)
+        [0.0, 1.0, 0.0]
+    };
+    let ux = normal[1] * helper[2] - normal[2] * helper[1];
+    let uy = normal[2] * helper[0] - normal[0] * helper[2];
+    let uz = normal[0] * helper[1] - normal[1] * helper[0];
+    let ulen = (ux * ux + uy * uy + uz * uz).sqrt();
+    if ulen <= 1e-15 {
+        return false;
+    }
+    let u = [ux / ulen, uy / ulen, uz / ulen];
+    let v = [
+        normal[1] * u[2] - normal[2] * u[1],
+        normal[2] * u[0] - normal[0] * u[2],
+        normal[0] * u[1] - normal[1] * u[0],
+    ];
+
+    // Translate relative to `ta[0]` before projecting to preserve precision at large offsets.
+    let origin = ta[0];
+    let proj_pt = |p: [f64; 3]| -> [f64; 2] {
+        let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        [
+            d[0] * u[0] + d[1] * u[1] + d[2] * u[2],
+            d[0] * v[0] + d[1] * v[1] + d[2] * v[2],
+        ]
     };
 
-    let pa = [[ta[0][u], ta[0][v]], [ta[1][u], ta[1][v]], [ta[2][u], ta[2][v]]];
-    let pb = [[tb[0][u], tb[0][v]], [tb[1][u], tb[1][v]], [tb[2][u], tb[2][v]]];
+    let pa = [proj_pt(ta[0]), proj_pt(ta[1]), proj_pt(ta[2])];
+    let pb = [proj_pt(tb[0]), proj_pt(tb[1]), proj_pt(tb[2])];
 
-    const EPS: f64 = 1e-6;
+    // Scale-adaptive tolerance so micro-triangles (e.g. 5e-7 mm) are detected while shared-edge
+    // neighbors on macro meshes never false-positive due to floating-point noise.
+    let mut max_edge_len = 0.0f64;
+    for tri in [&pa, &pb] {
+        for i in 0..3 {
+            let dx = tri[(i + 1) % 3][0] - tri[i][0];
+            let dy = tri[(i + 1) % 3][1] - tri[i][1];
+            max_edge_len = max_edge_len.max((dx * dx + dy * dy).sqrt());
+        }
+    }
+    if max_edge_len == 0.0 || !max_edge_len.is_finite() {
+        return false;
+    }
+    let eps = max_edge_len * 1e-6;
+
     for tri in [&pa, &pb] {
         for i in 0..3 {
             let p0 = tri[i];
@@ -479,7 +739,7 @@ fn triangles_overlap_2d(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [f64; 3]) 
             let nx = -ey;
             let ny = ex;
             let len = (nx * nx + ny * ny).sqrt();
-            if len <= 1e-12 {
+            if len <= max_edge_len * 1e-12 {
                 continue;
             }
             let nx = nx / len;
@@ -498,7 +758,7 @@ fn triangles_overlap_2d(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3], normal: [f64; 3]) 
                 max_b = max_b.max(proj);
             }
             // Strictly separated or only touching along a shared edge -> no interior overlap!
-            if max_a <= min_b + EPS || max_b <= min_a + EPS {
+            if max_a <= min_b + eps || max_b <= min_a + eps {
                 return false;
             }
         }

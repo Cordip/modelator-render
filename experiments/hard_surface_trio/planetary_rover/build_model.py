@@ -972,7 +972,7 @@ def check_clearances(parts):
     for i, j in tree.overlap(tree):
         if i < j and not any(k in triangles[j] for k in triangles[i]):
             raise ValueError(f"Intersection between {owners[i]} and {owners[j]}")
-    print("All solids closed and outward. No self-intersections or collisions.")
+    print("All solids closed and outward. No non-adjacent face-face intersections detected.")
 
 
 def export(path):

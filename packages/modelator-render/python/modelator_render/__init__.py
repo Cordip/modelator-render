@@ -48,7 +48,11 @@ def render(
     All axis-aligned orthographic views share one exact scale derived from the model AABB.
     """
     if isinstance(vertices_or_mesh, Mapping):
-        if triangles is not None and views is None:
+        if triangles is not None:
+            if views is not None:
+                raise TypeError(
+                    "render() received a mesh dict together with both positional second argument and views="
+                )
             # Allow positional spec call: render(mesh_dict, ["front", "right", "top"])
             views = triangles
         if "mesh" in vertices_or_mesh and isinstance(vertices_or_mesh["mesh"], Mapping):
@@ -128,7 +132,7 @@ def render_3mf(
     """Render a ``.3mf`` file from disk into orthographic PNG views."""
     view_list = _validate_views_arg(views)
     return _native.render_3mf(
-        str(path),
+        path,
         views=view_list,
         width=width,
         height=height,
@@ -159,8 +163,9 @@ def render_3mf_bytes(
 ) -> dict[str, bytes]:
     """Render a ``.3mf`` archive directly from in-memory bytes (``Model3MF.bytes``)."""
     view_list = _validate_views_arg(views)
+    payload = data if isinstance(data, bytes) else bytes(data)
     return _native.render_3mf_bytes(
-        bytes(data),
+        payload,
         views=view_list,
         width=width,
         height=height,
@@ -236,7 +241,7 @@ def render_cameras(
 
 
 def render_blueprint(
-    source: Scene | str | Path | bytes,
+    source: Scene | str | Path | bytes | bytearray | memoryview,
     *,
     views: Sequence[str] = ("front", "right", "top", "iso"),
     panel_width: int = 512,

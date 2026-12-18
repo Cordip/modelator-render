@@ -6,6 +6,7 @@ import array
 import io
 import math
 import struct
+import sys
 import zipfile
 import zlib
 from pathlib import Path
@@ -867,3 +868,321 @@ def test_negative_invalid_buffers_filesystem_and_path_traversal(tmp_path: Path) 
         scene.save_views(tmp_path, prefix="../escape_")
     with pytest.raises(ValueError, match="prefix"):
         scene.save_views(tmp_path, prefix="/abs_")
+
+
+# ===========================================================================
+# 4. DEEP REVIEW REGRESSION TESTS (P1-01..P1-09, P2-01..P2-28, P3-01..P3-07)
+# ===========================================================================
+
+
+def _signed_volume(verts: list[list[float]], tris: list[list[int]]) -> float:
+    vol6 = 0.0
+    for i0, i1, i2 in tris:
+        ax, ay, az = verts[i0]
+        bx, by, bz = verts[i1]
+        cx, cy, cz = verts[i2]
+        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    return vol6 / 6.0
+
+
+def test_regression_p1_03_xml_namespace_attrs_never_override_core() -> None:
+    xml_after = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:v="urn:vendor">
+  <resources><object id="1" type="model"><mesh>
+    <vertices>
+      <vertex x="0" y="0" z="0"/>
+      <vertex x="1" v:x="2" y="0" z="0"/>
+      <vertex x="0" y="1" z="0"/>
+    </vertices>
+    <triangles><triangle v1="0" v2="1" v3="2" v:v1="2"/></triangles>
+  </mesh></object></resources>
+  <build><item objectid="1" v:objectid="999"/></build>
+</model>"""
+    xml_before = xml_after.replace('x="1" v:x="2"', 'v:x="2" x="1"')
+    for xml in (xml_after, xml_before):
+        s = Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": xml}))
+        assert s.bounds == ((0.0, 0.0, 0.0), (1.0, 1.0, 0.0))
+
+
+def test_regression_p1_02_empty_shared_dag_fast_and_valid_dag_preserves_instances() -> None:
+    # Exponential 2^22 empty DAG must finish in milliseconds instead of hanging.
+    objs = ['<object id="1" type="model"><mesh><vertices/><triangles/></mesh></object>']
+    for i in range(2, 24):
+        objs.append(
+            f'<object id="{i}" type="model"><components>'
+            f'<component objectid="{i - 1}"/><component objectid="{i - 1}"/>'
+            f"</components></object>"
+        )
+    empty_dag_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f'<resources>{"".join(objs)}</resources>'
+        '<build><item objectid="23"/></build></model>'
+    )
+    with pytest.raises(ValueError, match="no valid triangles"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": empty_dag_xml}))
+
+    # Valid shared leaf referenced by two distinct transforms preserves both placements.
+    valid_dag_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">{box_xml_body(0, 1, 0, 1, 0, 1)}</object>
+    <object id="2" type="model"><components>
+      <component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+      <component objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>
+    </components></object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"""
+    s = Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": valid_dag_xml}))
+    assert s.part_count == 2
+    assert s.bounds[1][0] == pytest.approx(11.0, abs=1e-4)
+
+
+def test_regression_p1_04_coffee_mug_outward_volume_and_surface_vs_model_export(tmp_path: Path) -> None:
+    # Every closed part of every built-in model must have strictly positive outward signed volume.
+    for name, parts in [
+        ("coffee_mug", mr.models.make_coffee_mug()),
+        ("l_bracket", mr.models.make_l_bracket()),
+        ("shovel", mr.models.make_shovel()),
+        ("spur_gear", mr.models.make_gear()),
+        ("sphere", [mr.models.make_sphere(10.0, rings=12, segments=12)]),
+    ]:
+        for idx, (v, t) in enumerate(parts):
+            vol = _signed_volume(v, t)
+            assert vol > 0.0, f"{name} part {idx} has inverted/zero signed volume {vol}"
+
+    # Closed model exports with type="model", while open single-triangle patch exports with type="surface".
+    closed_bytes = Scene.from_parts(mr.models.make_coffee_mug()).to_3mf_bytes(verify=True)
+    with zipfile.ZipFile(io.BytesIO(closed_bytes)) as zf:
+        xml_closed = zf.read("3D/3dmodel.model").decode("utf-8")
+    assert 'type="model"' in xml_closed
+    assert 'type="surface"' not in xml_closed
+
+    open_scene = Scene.from_mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+    open_bytes = open_scene.to_3mf_bytes(verify=True)
+    with zipfile.ZipFile(io.BytesIO(open_bytes)) as zf:
+        xml_open = zf.read("3D/3dmodel.model").decode("utf-8")
+    assert 'type="surface"' in xml_open
+
+    # Streaming file export round-trips cleanly without leaving temp files behind.
+    out_file = tmp_path / "mug.3mf"
+    Scene.from_parts(mr.models.make_coffee_mug()).save_3mf(out_file, verify=True)
+    assert Scene.from_3mf(out_file).triangle_count == 744
+    assert list(tmp_path.iterdir()) == [out_file]
+
+
+def test_regression_p1_05_and_p2_20_buffer_endianness_alignment_and_mixed_inputs() -> None:
+    import ctypes
+    from modelator_render._native import NativeScene
+
+    # Native explicit-endian ctypes buffer (`<f` on little-endian) must work on both public & native API!
+    c_verts = (ctypes.c_float * 9)(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    c_tris = (ctypes.c_uint32 * 3)(0, 1, 2)
+    s_pub = Scene.from_buffers(memoryview(c_verts), memoryview(c_tris))
+    s_nat = NativeScene.from_buffers(memoryview(c_verts), memoryview(c_tris))
+    assert s_pub.extents == pytest.approx((1.0, 1.0, 0.0), abs=1e-6)
+    assert s_nat.extents == pytest.approx((1.0, 1.0, 0.0), abs=1e-6)
+
+    # Opposite-endian buffer MUST raise ValueError (never silently corrupt `1.0` -> `4.60e-41`!).
+    be_type = ctypes.c_float.__ctype_be__ if sys.byteorder == "little" else ctypes.c_float.__ctype_le__
+    wrong_verts = (be_type * 9)(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    with pytest.raises(ValueError, match="byte order"):
+        Scene.from_buffers(memoryview(wrong_verts), memoryview(c_tris))
+    with pytest.raises(ValueError, match="byte order"):
+        NativeScene.from_buffers(memoryview(wrong_verts), memoryview(c_tris))
+
+    # Unaligned C-contiguous float32 memoryview works safely without BufferError.
+    raw = bytearray(37)
+    raw[1:] = array.array("f", [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0]).tobytes()
+    unaligned_mv = memoryview(raw)[1:].cast("f")
+    s_unaligned = Scene.from_buffers(unaligned_mv, array.array("I", [0, 1, 2]))
+    assert s_unaligned.extents == pytest.approx((2.0, 3.0, 0.0), abs=1e-6)
+
+    # Mixed buffer + Python list inputs work in both Scene.from_mesh and Scene.from_parts.
+    s_mixed = Scene.from_mesh(array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0]), [[0, 1, 2]])
+    assert s_mixed.triangle_count == 1
+    s_parts_buf = Scene.from_parts([(array.array("f", [0, 0, 0, 1, 0, 0, 0, 1, 0]), array.array("I", [0, 1, 2]))])
+    assert s_parts_buf.triangle_count == 1
+
+
+def test_regression_p1_06_interior_diagonal_zero_cracks() -> None:
+    points = [(2.5, 0.5), (16.5, 7.5), (0.5, 7.5), (16.5, 0.5)]
+    vertices = [[x - 16.0, 0.0, 16.0 - y] for x, y in points]
+    cam = Camera.look_at((0.0, -1.0, 0.0), (0.0, 0.0, 0.0), projection="orthographic", ortho_half_extent=16.0)
+    bg = (245, 247, 250)
+    for ssaa in (1, 2, 4):
+        pixels = []
+        for faces in ([[0, 1, 2], [0, 3, 1]], [[2, 0, 3], [2, 3, 1]]):
+            png = Scene.from_mesh(vertices, faces).render_camera(
+                cam, width=32, height=32, ssaa=ssaa, cavity=False, background=bg
+            )
+            w, _, rgb = decode_png_rgb(png)
+            px = get_pixel(rgb, w, 8, 3)
+            assert px != bg, f"Crack at pixel (8,3) for ssaa={ssaa}, faces={faces}"
+            pixels.append(px)
+        assert pixels[0] == pixels[1]
+
+
+def test_regression_p2_01_high_offset_center_precision_and_p2_02_persp_scale() -> None:
+    # P2-01: box shifted to X=16_777_216 must render identically to box at X=0.
+    p0 = decode_png_rgb(
+        Scene.from_mesh(*mr.models.make_box(0, 2, 0, 1, 0, 2)).render_views(
+            ["front"], width=64, height=64, ssaa=False, cavity=False
+        )["front"]
+    )[2]
+    p1 = decode_png_rgb(
+        Scene.from_mesh(*mr.models.make_box(16_777_216, 16_777_218, 0, 1, 0, 2)).render_views(
+            ["front"], width=64, height=64, ssaa=False, cavity=False
+        )["front"]
+    )[2]
+    assert p0 == p1
+
+    # P2-02: perspective shading must survive extreme scales (1e-7 and 1e11).
+    cam = Camera.orbit(35.0, 25.0)
+    bg = (245, 247, 250)
+    w, _, rgb_ref = decode_png_rgb(
+        Scene.from_mesh(*mr.models.make_box(0, 1, 0, 1, 0, 1)).render_camera(
+            cam, width=64, height=64, cavity=False, background=bg
+        )
+    )
+    ref = get_pixel(rgb_ref, w, 32, 32)
+    assert ref != bg
+    for scale in (1e-7, 1e11):
+        w, _, rgb_s = decode_png_rgb(
+            Scene.from_mesh(*mr.models.make_box(0, scale, 0, scale, 0, scale)).render_camera(
+                cam, width=64, height=64, cavity=False, background=bg
+            )
+        )
+        c = get_pixel(rgb_s, w, 32, 32)
+        assert c == ref, f"Perspective scale {scale} lost face shading: got {c} vs {ref}"
+
+
+def test_regression_p2_06_perspective_cavity_no_false_brightening_on_flat_plane() -> None:
+    corners = [(-10, -12), (10, -12), (10, 12), (-10, 12)]
+    verts = []
+    for u, v in corners:
+        d = 1.0 / (1.0 + 0.052 * u)
+        verts.append([(u + 0.5) * d / 32.0, d, -(v + 0.5) * d / 32.0])
+    s = Scene.from_mesh(verts, [[0, 1, 2], [0, 2, 3]])
+    cam = Camera.look_at((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), projection="perspective", fov_deg=90.0)
+    w, _, rgb_off = decode_png_rgb(s.render_camera(cam, width=64, height=64, ssaa=False, cavity=False))
+    _, _, rgb_on = decode_png_rgb(s.render_camera(cam, width=64, height=64, ssaa=False, cavity=True))
+    assert get_pixel(rgb_on, w, 32, 32) == get_pixel(rgb_off, w, 32, 32)
+
+
+def test_regression_p2_08_09_10_grid_back_left_micro_and_extreme() -> None:
+    s = Scene.from_mesh(*mr.models.make_box(-20, 20, -20, 20, 0, 40))
+    w, _, front_rgb = decode_png_rgb(s.render_views(["front"], width=256, height=256, show_grid=True)["front"])
+    _, _, back_rgb = decode_png_rgb(s.render_views(["back"], width=256, height=256, show_grid=True)["back"])
+    # Count tick label pixels along the bottom ruler band in front vs back (must both have multiple ticks).
+    def bottom_ink(rgb: bytes) -> int:
+        return sum(1 for y in range(230, 255) for x in range(20, 236) if get_pixel(rgb, w, x, y)[0] < 160)
+
+    assert bottom_ink(back_rgb) >= bottom_ink(front_rgb) * 0.6
+
+    # Extreme origin with show_grid=True must not panic or fail.
+    cam_ext = Camera.look_at(
+        (1e20, -10.0, 0.0), (1e20, 0.0, 0.0), projection="orthographic", ortho_half_extent=1.0
+    )
+    png_ext = s.render_camera(cam_ext, width=128, height=128, show_grid=True)
+    assert png_ext.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_regression_p2_11_12_z_fighting_rotation_invariance_and_micro_scale() -> None:
+    tri_a = [(-10.0, -2.0, 0.0), (10.0, -2.0, 0.0), (0.0, 4.0, 0.0)]
+    tri_b = [(-1.0, -4.0, -0.1), (1.0, -4.0, 0.1), (0.0, 8.0, 0.0)]
+    counts = []
+    for rot in (lambda x, y, z: (x, y, z), lambda x, y, z: (y, -x, z), lambda x, y, z: (-x, -y, z)):
+        parts = [([list(rot(*p)) for p in v], [[0, 1, 2]]) for v in (tri_a, tri_b)]
+        counts.append(Scene.from_parts(parts).detect_z_fighting()["conflict_pairs"])
+    assert counts[0] == counts[1] == counts[2]
+
+    # Micro-scale overlapping triangles (5e-7 mm legs) must be detected.
+    micro = [[0.0, 0.0, 0.0], [5e-7, 0.0, 0.0], [0.0, 5e-7, 0.0]]
+    rep = Scene.from_parts([(micro, [[0, 1, 2]]), (micro, [[0, 1, 2]])]).detect_z_fighting(plane_tol=1e-6)
+    assert rep["conflict_pairs"] == 1
+
+
+def test_regression_p2_14_15_16_18_threemf_structure_ids_and_names() -> None:
+    # Truncated XML (missing </build></model>) must be rejected.
+    truncated = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="1" type="model"><mesh>
+    <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+    <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+  </mesh></object></resources>
+  <build><item objectid="1"/>"""
+    with pytest.raises(ValueError, match="Truncated|incomplete"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": truncated}))
+
+    # Numeric ID normalization: id="01" matched by objectid="1".
+    norm_id = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources><object id="01" type="model" name=" gear ">{box_xml_body(0, 1, 0, 1, 0, 1)}</object></resources>
+  <build><item objectid="1"/></build>
+</model>"""
+    s = Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": norm_id}))
+    assert s.part_names == [" gear "]
+
+    # Illegal XML 1.0 NUL char in part name must be rejected on export.
+    bad_name_scene = Scene.from_mesh(*mr.models.make_box(0, 1, 0, 1, 0, 1), name="bad\x00name")
+    with pytest.raises(ValueError, match="illegal XML"):
+        bad_name_scene.to_3mf_bytes(verify=True)
+
+    # External p:path on <item> rejected.
+    p_path_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+       xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources><object id="1" type="model">{box_xml_body(0, 1, 0, 1, 0, 1)}</object></resources>
+  <build><item objectid="1" p:path="/3D/other.model"/></build>
+</model>"""
+    with pytest.raises(ValueError, match="production path"):
+        Scene.from_3mf_bytes(build_zip_3mf({"3D/3dmodel.model": p_path_xml}))
+
+    # External TargetMode in _rels/.rels rejected.
+    bad_rels = """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="https://example.com/a.model" TargetMode="External" Id="rel0"
+                Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>"""
+    with pytest.raises(ValueError, match="TargetMode"):
+        Scene.from_3mf_bytes(build_zip_3mf({"_rels/.rels": bad_rels, "3D/3dmodel.model": norm_id}))
+
+
+def test_regression_p2_21_23_24_and_p3_02_05_misc_contracts() -> None:
+    import os
+    from modelator_render._native import NativeCamera, NativeScene
+
+    # P2-21: POSIX non-UTF-8 path raises FileNotFoundError (not UnicodeEncodeError).
+    if os.name == "posix":
+        non_utf8 = Path(os.fsdecode(b"/nonexistent-modelator-\xff.3mf"))
+        with pytest.raises(FileNotFoundError):
+            Scene.from_3mf(non_utf8)
+
+    # P2-23: duplicate z_rings deduplicated cleanly.
+    v, t = mr.models.make_cylinder(5.0, 0.0, 10.0, z_rings=(5.0, 5.0))
+    assert Scene.from_mesh(v, t).triangle_count > 0
+
+    # P2-24: gear with thin wall raises crisp ValueError.
+    with pytest.raises(ValueError, match="root_radius"):
+        mr.models.make_gear(bore_radius=12.0, root_radius=14.0, outer_radius=20.0)
+
+    # P3-07: concave polygon rejected by make_convex_prism.
+    with pytest.raises(ValueError, match="convex"):
+        mr.models.make_convex_prism([(0, 0), (4, 0), (4, 1), (1, 1), (1, 4), (0, 4)], 0.0, 5.0)
+
+    # P3-05: render(mesh_dict, pos_arg, views=...) raises TypeError; duplicate native camera names rejected.
+    box_v, box_t = mr.models.make_box(0, 10, 0, 10, 0, 10)
+    with pytest.raises(TypeError):
+        mr.render({"vertices": box_v, "triangles": box_t}, ["front"], views=["top"])
+
+    ns = NativeScene.from_mesh(box_v, box_t)
+    c = NativeCamera.preset("front")
+    with pytest.raises(ValueError, match="Duplicate camera"):
+        ns.render_cameras([("dup", c), ("dup", c)])
+
+    # P3-02: short blueprint panel (512x48) succeeds without badge collision.
+    bp = Scene.from_mesh(box_v, box_t).render_blueprint(panel_width=512, panel_height=48, show_labels=True)
+    assert bp.startswith(b"\x89PNG\r\n\x1a\n")
+
